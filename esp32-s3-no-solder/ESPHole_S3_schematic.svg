@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 700" font-family="DejaVu Sans, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333"/>
+    </marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1565c0"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="700" fill="#ffffff"/>
+  <text x="550" y="38" text-anchor="middle" font-size="24" font-weight="bold" fill="#111">ESPHole S3 : zero-solder wiring</text>
+  <text x="550" y="62" text-anchor="middle" font-size="14" fill="#555">YD-ESP32-S3 (ESP32-S3-WROOM-1 N8R2, 8 MB flash, 2 MB PSRAM). One USB-C cable, nothing on the header pins.</text>
+
+  <!-- Power -->
+  <rect x="40" y="150" width="190" height="110" rx="12" fill="#fff8e1" stroke="#f9a825" stroke-width="2"/>
+  <text x="135" y="185" text-anchor="middle" font-size="17" font-weight="bold">USB charger</text>
+  <text x="135" y="210" text-anchor="middle" font-size="14">5 V, 1 A or more</text>
+  <text x="135" y="232" text-anchor="middle" font-size="12" fill="#666">or a router USB port</text>
+
+  <!-- PC flashing -->
+  <rect x="40" y="400" width="190" height="110" rx="12" fill="#f3f3f3" stroke="#888" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="135" y="435" text-anchor="middle" font-size="17" font-weight="bold">PC (one time)</text>
+  <text x="135" y="460" text-anchor="middle" font-size="14">Arduino IDE upload</text>
+  <text x="135" y="482" text-anchor="middle" font-size="12" fill="#666">then move to the charger</text>
+
+  <!-- Board -->
+  <rect x="330" y="110" width="400" height="470" rx="14" fill="#1b1b1b" stroke="#000" stroke-width="2"/>
+  <text x="530" y="140" text-anchor="middle" font-size="16" font-weight="bold" fill="#fff">YD-ESP32-S3 dev board</text>
+
+  <rect x="350" y="160" width="160" height="60" rx="8" fill="#9e9e9e" stroke="#ddd"/>
+  <text x="430" y="186" text-anchor="middle" font-size="14" font-weight="bold" fill="#111">USB-C "COM"</text>
+  <text x="430" y="205" text-anchor="middle" font-size="11" fill="#111">via CH343P (flash + power)</text>
+
+  <rect x="550" y="160" width="160" height="60" rx="8" fill="#9e9e9e" stroke="#ddd"/>
+  <text x="630" y="186" text-anchor="middle" font-size="14" font-weight="bold" fill="#111">USB-C "USB"</text>
+  <text x="630" y="205" text-anchor="middle" font-size="11" fill="#111">native USB (power OK)</text>
+
+  <rect x="350" y="240" width="170" height="64" rx="8" fill="#263238" stroke="#80cbc4"/>
+  <circle cx="374" cy="272" r="11" fill="#43a047" stroke="#fff"/>
+  <text x="392" y="266" font-size="13" font-weight="bold" fill="#fff">RGB LED</text>
+  <text x="392" y="285" font-size="12" fill="#b2dfdb">GPIO48 (status)</text>
+
+  <rect x="540" y="240" width="170" height="64" rx="8" fill="#263238" stroke="#80cbc4"/>
+  <circle cx="564" cy="272" r="11" fill="#212121" stroke="#fff"/>
+  <text x="582" y="266" font-size="13" font-weight="bold" fill="#fff">BOOT button</text>
+  <text x="582" y="285" font-size="12" fill="#b2dfdb">GPIO0 (pause)</text>
+
+  <rect x="350" y="320" width="360" height="40" rx="8" fill="#263238" stroke="#555"/>
+  <text x="530" y="345" text-anchor="middle" font-size="12" fill="#ccc">AMS1117 3.3 V regulator (onboard), RST button</text>
+
+  <rect x="390" y="380" width="280" height="120" rx="6" fill="#bdbdbd" stroke="#eee"/>
+  <text x="530" y="420" text-anchor="middle" font-size="15" font-weight="bold" fill="#111">ESP32-S3-WROOM-1</text>
+  <text x="530" y="442" text-anchor="middle" font-size="14" fill="#111">N8R2</text>
+  <text x="530" y="464" text-anchor="middle" font-size="12" fill="#333">dual core 240 MHz, Wi-Fi 2.4 GHz</text>
+  <text x="530" y="484" text-anchor="middle" font-size="12" fill="#333">blocklist loads into PSRAM</text>
+  <rect x="455" y="500" width="150" height="26" fill="#212121"/>
+  <text x="530" y="518" text-anchor="middle" font-size="11" fill="#aaa">PCB antenna</text>
+
+  <text x="530" y="560" text-anchor="middle" font-size="12" fill="#ff8a80">Header pins: nothing connected</text>
+
+  <!-- Wires -->
+  <line x1="230" y1="205" x2="345" y2="190" stroke="#333" stroke-width="3" marker-end="url(#a)"/>
+  <text x="250" y="180" font-size="12" fill="#333">USB-C cable</text>
+  <line x1="230" y1="455" x2="345" y2="205" stroke="#888" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#a)"/>
+  <text x="135" y="530" text-anchor="middle" font-size="12" fill="#666">dashed line = flashing only</text>
+
+  <!-- Wi-Fi -->
+  <path d="M672 530 Q 760 560 830 470" fill="none" stroke="#1565c0" stroke-width="2.5" stroke-dasharray="4 5" marker-end="url(#ab)"/>
+  <text x="742" y="580" font-size="13" fill="#1565c0">Wi-Fi 2.4 GHz</text>
+
+  <rect x="820" y="370" width="240" height="100" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2"/>
+  <text x="940" y="400" text-anchor="middle" font-size="17" font-weight="bold">Home router</text>
+  <text x="940" y="424" text-anchor="middle" font-size="13">DHCP DNS server =</text>
+  <text x="940" y="446" text-anchor="middle" font-size="13" font-weight="bold">192.168.1.53 (ESPHole)</text>
+
+  <rect x="820" y="150" width="240" height="120" rx="12" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2"/>
+  <text x="940" y="182" text-anchor="middle" font-size="17" font-weight="bold">Phones, PCs, TVs</text>
+  <text x="940" y="206" text-anchor="middle" font-size="13">ask ESPHole for names</text>
+  <text x="940" y="228" text-anchor="middle" font-size="13">ads get 0.0.0.0</text>
+  <text x="940" y="250" text-anchor="middle" font-size="13">rest go to 1.1.1.1 / 9.9.9.9</text>
+  <line x1="940" y1="365" x2="940" y2="275" stroke="#2e7d32" stroke-width="2.5" marker-end="url(#a)" marker-start="url(#a)"/>
+
+  <!-- Legend -->
+  <rect x="40" y="600" width="1020" height="80" rx="10" fill="#fafafa" stroke="#ddd"/>
+  <text x="60" y="625" font-size="14" font-weight="bold">RGB LED</text>
+  <circle cx="70" cy="650" r="8" fill="#1e88e5"/><text x="84" y="655" font-size="13">blinking blue: joining Wi-Fi</text>
+  <circle cx="300" cy="650" r="8" fill="#43a047"/><text x="314" y="655" font-size="13">green: blocking active</text>
+  <circle cx="490" cy="650" r="8" fill="#e53935"/><text x="504" y="655" font-size="13">red flash: ad blocked</text>
+  <circle cx="670" cy="650" r="8" fill="#fb8c00"/><text x="684" y="655" font-size="13">amber: paused</text>
+  <circle cx="815" cy="650" r="8" fill="#ab47bc"/><text x="829" y="655" font-size="13">blinking purple: no blocklist</text>
+  <text x="1040" y="625" text-anchor="end" font-size="12" fill="#777">BOOT short press = pause / resume</text>
+</svg>

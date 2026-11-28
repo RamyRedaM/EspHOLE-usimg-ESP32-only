@@ -4,6 +4,10 @@
 
 ![EspHOLE schematic](ESPHole_schematic.png)
 
+> **Two ways to build it**
+> - **Classic build** (this page): any ESP32 board, with an optional OLED, two LEDs and a push button on a breadboard.
+> - **Zero-solder ESP32-S3 build**: a YD-ESP32-S3 N8R2 board on a USB charger, nothing wired to the pins. It uses the onboard RGB LED and BOOT button, and the 2 MB PSRAM holds bigger blocklists. See [`esp32-s3-no-solder/`](esp32-s3-no-solder/README.md).
+
 ---
 
 ## Contents
@@ -337,6 +341,7 @@ Example: `curl -u admin:yourpass -X POST http://192.168.1.53/api/pause`
 | `esphole.ino` | Firmware: DNS engine, web dashboard, OLED, LEDs, button |
 | `config.h` | All user settings (Wi-Fi, IP, DNS, allowlist, pins, password) |
 | `gen_blocklist.py` | Builds `data/blocklist.bin` from public lists |
+| `esp32-s3-no-solder/` | Zero-solder ESP32-S3 edition: firmware, config, wiring diagram, guide |
 | `ESPHole_schematic.png` / `.svg` | Circuit schematic and parts list |
 | `LICENSE` | MIT license |
 
