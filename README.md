@@ -55,6 +55,27 @@ EspHOLE is a small DNS server. Every phone, PC and TV in your home asks it for t
 | A phone | To choose your Wi-Fi during setup. |
 | A home Wi-Fi network on **2.4 GHz** | The ESP32 cannot see 5 GHz-only networks. Most routers broadcast both. |
 
+### Your board
+
+<img src="docs/board_photo.jpg" alt="YD-ESP32-S3 N8R2 board used for EspHOLE" width="300" align="right">
+
+The board used to build and test this project: **YD-ESP32-S3** with the **ESP32-S3-WROOM-1 N8R2** module.
+
+| Part on the board (photo, top to bottom) | Use in EspHOLE |
+|---|---|
+| **Left USB-C** (next to the small square CH343P chip) | **COM** port: flashing, serial log and power |
+| **Right USB-C** | Native USB: power only |
+| **White square LED** marked "RGB" | Status light (cyan, blue, green, red...) |
+| **Three tiny LEDs** left of "RGB" | Power (red, always on) and serial TX / RX |
+| **BOOT** button | Short press = pause, hold 5 s = forget Wi-Fi |
+| **RST** button | Restart |
+| **Metal module** marked N8R2 | The ESP32-S3: 8 MB flash, 2 MB PSRAM, Wi-Fi antenna at the bottom edge |
+| Header pins on both sides | **Not used.** Nothing to wire. |
+
+> The **red LED that is always on is the power LED**, not an error. The status light is the white square RGB LED. If that one never lights, the board still works: some versions need the tiny "RGB" pad bridged before the LED works.
+
+<br clear="right">
+
 ### PC software
 
 You only need **one** of the two flashing paths: A or B.
