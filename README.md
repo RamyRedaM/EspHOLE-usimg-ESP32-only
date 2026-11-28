@@ -36,7 +36,7 @@ EspHOLE is a small DNS server. Every phone, PC and TV in your home asks it for t
                                                      |                 no  -> asks 1.1.1.1, passes the answer back
 ```
 
-- The blocklist (about 80,000 ad and tracker domains from the [StevenBlack hosts list](https://github.com/StevenBlack/hosts)) is **downloaded by the ESP32 itself**. It is stored as 4-byte hashes in the 2 MB PSRAM, so every lookup takes microseconds.
+- The blocklist (about **256,000 ad, tracker, YouTube-ad and Smart TV domains**, from three GitHub lists) is **downloaded by the ESP32 itself**. It is stored as 4-byte hashes in the 2 MB PSRAM, so every lookup takes microseconds.
 - A copy is saved in flash, so it survives power cuts. The list refreshes itself once a week.
 - Blocking `ads.example.com` also blocks `x.ads.example.com`.
 - Wi-Fi is set up from your phone. You don't need to edit any code.
@@ -171,7 +171,7 @@ Use this path if you want to change `config.h` (blocklist sources, allowlist, up
 6. Click **Upload** (the right-arrow button). The board switches to download mode by itself. If it hangs on `Connecting....`, hold **BOOT**, tap **RST**, then release **BOOT**.
 7. Open **Tools > Serial Monitor** at **115200** baud and press **RST**. You should see:
    ```
-   EspHOLE S3-2.0 starting
+   EspHOLE S3-2.1 starting
    [hw] PSRAM found (about 2000 KB free), flash 8 MB
    [setup] join Wi-Fi "EspHOLE-Setup" (password esphole123), then open http://192.168.4.1
    ```
@@ -224,22 +224,36 @@ The board can stay on the PC, or move it to a USB charger now.
 
 You don't need to do anything here. On the first start with internet access, EspHOLE:
 
-1. Downloads the StevenBlack hosts list from GitHub (about 3.5 MB of text, 30 to 60 seconds; the LED blinks white).
-2. Turns about **80,000 domains** into a sorted table in PSRAM.
+1. Downloads three lists from GitHub, about 5 MB of text in total. This takes 1 to 2 minutes, and the LED blinks white.
+
+   | List | Domains | What it blocks |
+   |---|---|---|
+   | [HaGeZi Multi PRO](https://github.com/hagezi/dns-blocklists) | ~240,000 | Ads, trackers, telemetry, scams, malware. Updated every day. |
+   | [kboghdady YouTube ads](https://github.com/kboghdady/youTube_ads_4_pi-hole) | ~16,000 | YouTube ad servers |
+   | [Perflyst SmartTV](https://github.com/Perflyst/PiHoleBlocklist) | ~500 | Smart TV ads and tracking (Samsung, LG and others) |
+
+2. Merges them into a sorted table of about **256,000 domains** (1 MB) in PSRAM.
 3. Saves a copy in flash as `/blocklist.bin`.
 4. Turns **green**.
 
-After that, it downloads a fresh copy **once a week** (set by `BLOCKLIST_AUTO_UPDATE_HOURS` in `config.h`). You can also press **Update blocklist now** on the dashboard at any time. If a download fails, it retries every 10 minutes.
+**Weekly update.** Every week it downloads the lists again. You can also press **Update blocklist now** on the dashboard at any time.
+- Blocking keeps working during the update: the board answers from the saved copy in flash while the new list downloads.
+- If any list fails to download, the **old list is kept** and nothing changes.
+- With no list at all, it retries every 10 minutes.
+- The dashboard button **Weekly auto-update: ON / OFF** turns the weekly download on or off. The setting is kept after a restart.
 
-**Optional: build your own list on a PC**
+> **YouTube, honestly:** YouTube sends many video ads from the same servers as the videos. DNS blocking removes banner and tracking ads, and some video ads, but not all of them. For a browser, uBlock Origin works better for YouTube.
+
+**Optional: use your own list built on a PC**
 
 ```bash
-python3 tools/gen_blocklist.py                                  # default StevenBlack list
-python3 tools/gen_blocklist.py -s https://example.org/list.txt -s mylist.txt --max 400000
+python3 tools/gen_blocklist.py                                  # default: StevenBlack list
+python3 tools/gen_blocklist.py -s https://example.org/list.txt -s mylist.txt --max 350000
 ```
-This writes `tools/data/blocklist.bin`. On the dashboard, use **Upload my own blocklist.bin** (user `admin`, your dashboard password). The next weekly update replaces it with the online sources, so if you want to keep a custom list, set `BLOCKLIST_AUTO_UPDATE_HOURS 0` (Path B).
-
----
+This writes `tools/data/blocklist.bin`. On the dashboard, use **Upload my own blocklist.bin** (user `admin`, your dashboard password).
+- The upload **replaces** the current list. It doesn't add to it.
+- Uploading **switches Weekly auto-update OFF** automatically, so your list is kept. Switch it back ON from the dashboard whenever you want the online lists again.
+- Keep custom lists under about **350,000 domains**, so the copy fits in flash.
 
 ## 9. Step 5: Point your network at EspHOLE
 
@@ -275,10 +289,10 @@ On some ISP routers the DNS field is locked. If yours is, use Option 2.
 ## 10. Step 6: Test it
 
 1. Open **`http://esphole.local`** (or `http://192.168.1.53`, your fixed IP). The dashboard appears.
-2. Type `doubleclick.net` in **test a domain** and press **Check**. It should say **blocked**.
+2. Type `googlesyndication.com` in **test a domain** and press **Check**. It should say **blocked**.
 3. From a PC on your network, run:
    ```
-   nslookup doubleclick.net 192.168.1.53
+   nslookup googlesyndication.com 192.168.1.53
    ```
    The answer should be `0.0.0.0`. Then run `nslookup google.com 192.168.1.53`, which should give a normal address.
 4. Browse a few news sites. On the dashboard, **Blocked** and **Recently blocked** start counting, and the LED flashes red on each block.
@@ -317,14 +331,15 @@ If the LED never lights at all, some boards need the tiny **"RGB"** solder pad b
 | Item | What it does |
 |---|---|
 | Queries / Blocked / Blocked % | Live counters since the last restart |
-| Domains in list | Size of the blocklist, and where it is stored (PSRAM) |
+| Domains in list | Size of the blocklist, and where it is stored (PSRAM; "flash, updating" during a download) |
 | Forwarded / timeouts | Lookups sent to Cloudflare / Quad9 |
 | Pause / resume | Same as a short press on BOOT |
 | Update blocklist now | Downloads the lists again |
+| Weekly auto-update: ON / OFF | Turns the weekly download on or off (kept after a restart) |
 | Test a domain | Checks whether a name is on the blocklist |
 | Recently blocked | The last 20 blocked names |
 | Wi-Fi, fixed IP and password | Change network, IP or dashboard password |
-| Upload my own blocklist.bin | Load a list made with `gen_blocklist.py` |
+| Upload my own blocklist.bin | Load a list made with `gen_blocklist.py` (replaces the current list and turns weekly auto-update OFF) |
 | Restart | Restarts the board |
 
 Viewing the dashboard is open to anyone on your network. **Buttons that change something ask for user `admin` and your dashboard password.**
@@ -338,15 +353,15 @@ Viewing the dashboard is open to anyone on your network. **Buttons that change s
 | Move to a new router or change the Wi-Fi password | Dashboard > *Wi-Fi, fixed IP and password*. If the old Wi-Fi is already gone, hold **BOOT for 5 s** and repeat Step 3. |
 | Change the fixed IP | Dashboard > *Wi-Fi, fixed IP and password*, then update the router's DNS (Step 5) |
 | Change the dashboard password | Same page, "Dashboard password" |
-| Add blocklist sources (up to 4), allow a domain, change the upstream DNS, LED brightness, weekly update | Edit `config.h` and upload with Arduino IDE (Path B, with *Erase All Flash* **Disabled** so your Wi-Fi is kept) |
+| Add or remove blocklist sources, allow a domain, change the upstream DNS, LED brightness, weekly update | Edit `config.h` and upload with Arduino IDE (Path B, with *Erase All Flash* **Disabled** so your Wi-Fi is kept) |
 | Start completely fresh | Web flasher > **Erase Flash**, then flash again (Step 2) |
 
 Useful `config.h` settings:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `BLOCKLIST_SOURCES[]` | StevenBlack hosts | URLs of hosts files, domain lists or adblock `||domain^` lists |
-| `BLOCKLIST_AUTO_UPDATE_HOURS` | 168 | Re-download interval. 0 = manual only |
+| `BLOCKLIST_SOURCES[]` | HaGeZi PRO, kboghdady YouTube, Perflyst SmartTV | URLs of hosts files, domain lists or adblock `\|\|domain^` lists. StevenBlack and GoodbyeAds YouTube are included as optional lines: remove the `//` to turn them on. |
+| `BLOCKLIST_AUTO_UPDATE_HOURS` | 168 | Re-download interval. 0 = manual only. The dashboard ON/OFF button overrides it without reflashing. |
 | `ALLOWLIST[]` | 4 entries | Domains never blocked (with their subdomains) |
 | `UPSTREAM_DNS_1` / `_2` | 1.1.1.1 / 9.9.9.9 | Where allowed lookups go |
 | `BLOCK_SUBDOMAINS` | 1 | Also block subdomains of listed domains |
@@ -355,6 +370,23 @@ Useful `config.h` settings:
 | `USE_RGB_LED` | 1 | 0 = LED off (for bedrooms) |
 
 ---
+
+### Updating the firmware
+
+Your Wi-Fi, fixed IP, dashboard password and saved blocklist are kept.
+
+1. Download the new `firmware/bin/EspHOLE_S3_full_0x0.bin` from this repository.
+2. Open <https://espressif.github.io/esptool-js/>, click **Connect** and pick the CH343 port.
+3. **Don't press Erase Flash.**
+4. Flash Address `0x0`, choose the file, click **Program**.
+5. Press **RST**. The dashboard footer shows the new version (`fw S3-2.1`).
+
+Changes in **S3-2.1**:
+- Fixed *flash full, kept in RAM only*: when flash has no room for two copies, the old copy is replaced, so the new list is always saved.
+- Big lists download properly: PSRAM is freed during the download while blocking continues from the flash copy.
+- If any list fails to download, the old list is kept.
+- New default lists: HaGeZi PRO + kboghdady YouTube + Perflyst SmartTV (about 256,000 domains, up from 82,000).
+- New dashboard button: **Weekly auto-update ON / OFF**. Uploading your own list switches it OFF.
 
 ## 13. Troubleshooting
 
@@ -370,6 +402,10 @@ Useful `config.h` settings:
 | My home Wi-Fi isn't in the list | It may be 5 GHz only. Enable 2.4 GHz on the router (or a separate 2.4 GHz SSID). |
 | Back to slow cyan after saving | Wrong Wi-Fi password, or out of range. Repeat Step 3. |
 | LED purple for a long time | No internet from the board, or GitHub is blocked. Check the dashboard's *List* status line, then press **Update blocklist now**. |
+| Dashboard: *update failed (1 of 3 lists), old list kept* | One list server didn't answer. Nothing was lost. Press **Update blocklist now** later. |
+| Dashboard: *flash full, kept in RAM only* | Fixed in firmware S3-2.1: flash the new `EspHOLE_S3_full_0x0.bin` (see [Updating the firmware](#updating-the-firmware)). |
+| Dashboard: *too big for flash: lost on restart* | The list is over about 350,000 domains. Remove a source in `config.h`, or upload a smaller list. |
+| My uploaded list disappeared | The weekly update replaced it. Upload again: this now switches Weekly auto-update OFF so it stays. |
 | Dashboard works but nothing is blocked | The device isn't using EspHOLE for DNS. Check Step 5, and turn off browser *secure DNS* and Android *Private DNS*. |
 | A site or app broke | Pause with the BOOT button to confirm. Test its domains on the dashboard, add them to `ALLOWLIST` in `config.h` and re-upload. |
 | `esphole.local` doesn't open | Use the IP address. Some Android phones don't support `.local`. |
@@ -382,10 +418,10 @@ Useful `config.h` settings:
 
 | Item | Value |
 |---|---|
-| Blocklist in PSRAM | Up to about 450,000 domains (2 MB PSRAM) |
-| Blocklist copy in flash | Up to about 390,000 domains (1.5 MB LittleFS) |
-| Default StevenBlack list | About 80,000 domains (~330 KB) |
-| Firmware size | 1.24 MB of the 3 MB app partition |
+| Blocklist in PSRAM | Up to 450,000 domains (2 MB PSRAM) |
+| Blocklist copy in flash | Up to about 350,000 domains (1.5 MB LittleFS) |
+| Default lists (HaGeZi PRO + YouTube + SmartTV) | About 256,000 domains (~1 MB) |
+| Firmware size | 1.24 MB of the 3.3 MB app partition |
 | Lookup time | Microseconds (binary search in PSRAM) |
 | Lookups in flight | 64 at once (plenty for a home) |
 | Suitable for | Homes and small offices with up to about 30 devices |
@@ -403,6 +439,7 @@ Security notes:
 
 - Compiled with **Arduino-ESP32 4.0.0** for *ESP32S3 Dev Module* (8 MB flash, QSPI PSRAM, *8M with spiffs*), with zero warnings at `-Wall`. The prebuilt `.bin` files come from that build.
 - The on-board list parser was tested against the live StevenBlack hosts file, and gives **exactly the same 81,682 domains** as `tools/gen_blocklist.py`. Uploaded and downloaded lists therefore behave the same.
+- Firmware S3-2.1: the parser was run on the three default lists (HaGeZi PRO, kboghdady YouTube, Perflyst SmartTV) and gives **255,860 unique domains (999 KB)**, which fits PSRAM and flash. It also confirmed that `youtube.com`, `www.youtube.com` and `googlevideo.com` are not blocked.
 - The DNS engine and dashboard come from the original EspHOLE build.
 
 ---

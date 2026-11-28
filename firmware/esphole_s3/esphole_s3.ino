@@ -11,7 +11,7 @@
 //    pick your home Wi-Fi, type the password, choose a fixed IP. Saved in flash.
 //  * Answers DNS on UDP port 53. Blocked names get 0.0.0.0 / ::, the rest
 //    is forwarded to Cloudflare (Quad9 as backup) and relayed back.
-//  * Downloads its own blocklist from the internet (StevenBlack hosts by
+//  * Downloads its own blocklist from the internet (HaGeZi PRO + YouTube + SmartTV by
 //    default), keeps it in PSRAM and saves a copy in flash.
 //  * Web dashboard at http://esphole.local : stats, pause, update list,
 //    test a domain, Wi-Fi settings, upload your own blocklist.bin.

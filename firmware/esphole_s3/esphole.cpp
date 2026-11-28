@@ -11,7 +11,7 @@
 //    pick your home Wi-Fi, type the password, choose a fixed IP. Saved in flash.
 //  * Answers DNS on UDP port 53. Blocked names get 0.0.0.0 / ::, the rest
 //    is forwarded to Cloudflare (Quad9 as backup) and relayed back.
-//  * Downloads its own blocklist from the internet (StevenBlack hosts by
+//  * Downloads its own blocklist from the internet (HaGeZi PRO + YouTube + SmartTV by
 //    default), keeps it in PSRAM and saves a copy in flash.
 //  * Web dashboard at http://esphole.local : stats, pause, update list,
 //    test a domain, Wi-Fi settings, upload your own blocklist.bin.
@@ -60,7 +60,8 @@ static const uint32_t PENDING_TIMEOUT_MS  = 2500;
 static const int      RECENT_N            = 20;
 static const char*    LIST_PATH           = "/blocklist.bin";
 static const char*    LIST_TMP            = "/blocklist.tmp";
-static const char*    FW_VERSION          = "S3-2.0";
+static const char*    FW_VERSION          = "S3-2.1";
+static const uint32_t MAX_DOMAINS         = 450000;
 
 // --------------------------------------------------------------- Globals ----
 WiFiUDP     dnsUdp;    // clients  <-> EspHOLE
@@ -114,6 +115,11 @@ uint32_t  listUpdatedAt = 0;   // millis() of the last successful load
 // Background download
 volatile bool     dlRunning = false;
 volatile bool     dlReady   = false;
+volatile bool     dlFailed  = false;
+volatile bool     dlSaveInLoop = false;
+bool              dlHadList = false;
+bool              tempFileMode = false;   // list served from flash during a download
+bool              autoUpdate = true;      // weekly download on/off (saved in flash)
 volatile uint32_t dlCount   = 0;
 uint32_t*         dlBuf     = nullptr;
 bool              dlInPsram = false;
@@ -181,6 +187,13 @@ static void loadSettings() {
   cfg.ip      = prefs.getString("ip", "");
   cfg.gw      = prefs.getString("gw", "");
   cfg.mask    = prefs.getString("mask", "");
+  autoUpdate  = prefs.getBool("autoupd", BLOCKLIST_AUTO_UPDATE_HOURS > 0);
+  prefs.end();
+}
+
+static void saveAutoUpdate() {
+  prefs.begin("esphole", false);
+  prefs.putBool("autoupd", autoUpdate);
   prefs.end();
 }
 
@@ -392,6 +405,8 @@ static bool fetchSource(DlCtx& c, const char* url) {
     http.end();
     return false;
   }
+  int expected = http.getSize();             // -1 when the server does not say
+  size_t got = 0;
   auto* s = http.getStreamPtr();
   static char line[512];
   size_t ll = 0;
@@ -406,6 +421,7 @@ static bool fetchSource(DlCtx& c, const char* url) {
     }
     int r = s->readBytes(chunk, avail > (int)sizeof(chunk) ? sizeof(chunk) : avail);
     lastData = millis();
+    got += r;
     for (int i = 0; i < r; i++) {
       char ch = (char)chunk[i];
       if (ch == '\n') { line[ll] = 0; parseLine(c, line); ll = 0; }
@@ -415,34 +431,77 @@ static bool fetchSource(DlCtx& c, const char* url) {
   }
   if (ll) { line[ll] = 0; parseLine(c, line); }
   http.end();
+  if (expected > 0 && got < (size_t)expected && c.n < c.cap) {
+    setDl("download cut off (%u of %d bytes)", (unsigned)got, expected);
+    return false;
+  }
   return true;
 }
 
+// Space left in the LittleFS partition, in bytes
+static size_t fsFree() {
+  size_t t = LittleFS.totalBytes(), u = LittleFS.usedBytes();
+  return t > u ? t - u : 0;
+}
+
+// Before a download: move the current list out of PSRAM and keep blocking
+// by searching the saved copy in flash. This frees the whole PSRAM for the
+// new list, so lists of 300,000+ domains can be downloaded.
+static bool switchToFileMode() {
+  if (fileMode || !hashes) return fileMode;
+  File f = LittleFS.open(LIST_PATH, "r");
+  if (!f) return false;
+  uint8_t hdr[8]; uint32_t n = 0;
+  bool ok = f.read(hdr, 8) == 8 && memcmp(hdr, "EHB1", 4) == 0;
+  if (ok) { memcpy(&n, hdr + 4, 4); ok = (size_t)f.size() == 8 + (size_t)n * 4 && n > 0; }
+  if (!ok) { f.close(); return false; }       // no good copy in flash: keep RAM list
+  free(hashes); hashes = nullptr;
+  listFile = f; hashCount = n; fileMode = true; inPsram = false;
+  tempFileMode = true;
+  Serial.printf("[update] serving %lu domains from flash during download\n", (unsigned long)n);
+  return true;
+}
+
+static void finishTask(const char* msg) {
+  if (msg) setDl("%s", msg);
+  dlFailed = true;
+  dlRunning = false;
+  vTaskDelete(nullptr);
+}
+
 static void downloadTask(void*) {
-  // Leave room for the current list plus a safety margin.
+  LittleFS.remove(LIST_TMP);                  // leftover from an interrupted update
+
   size_t freeBytes = psramFound() ? ESP.getMaxAllocPsram() : ESP.getMaxAllocHeap();
   size_t margin = psramFound() ? 128 * 1024 : 80 * 1024;
   uint32_t cap = freeBytes > margin ? (freeBytes - margin) / 4 : 0;
-  if (cap > 450000) cap = 450000;
-  if (cap < 1000) { setDl("not enough memory"); dlRunning = false; vTaskDelete(nullptr); return; }
+  if (cap > MAX_DOMAINS) cap = MAX_DOMAINS;
+  if (cap < 1000) { finishTask("not enough memory"); return; }
 
   uint32_t* buf = psramFound() ? (uint32_t*)ps_malloc(cap * 4) : nullptr;
   bool inPs = buf != nullptr;
   if (!buf) buf = (uint32_t*)malloc(cap * 4);
-  if (!buf) { setDl("not enough memory"); dlRunning = false; vTaskDelete(nullptr); return; }
+  if (!buf) { finishTask("not enough memory"); return; }
+  Serial.printf("[update] room for %lu domains\n", (unsigned long)cap);
 
   DlCtx c = { buf, cap, 0 };
-  int ok = 0;
-  for (size_t i = 0; i < sizeof(BLOCKLIST_SOURCES) / sizeof(BLOCKLIST_SOURCES[0]); i++) {
-    setDl("downloading list %u", (unsigned)(i + 1));
+  const size_t nSrc = sizeof(BLOCKLIST_SOURCES) / sizeof(BLOCKLIST_SOURCES[0]);
+  size_t ok = 0;
+  for (size_t i = 0; i < nSrc; i++) {
+    setDl("downloading list %u of %u", (unsigned)(i + 1), (unsigned)nSrc);
     Serial.printf("[update] %s\n", BLOCKLIST_SOURCES[i]);
     if (fetchSource(c, BLOCKLIST_SOURCES[i])) ok++;
+    else Serial.printf("[update] list %u failed: %s\n", (unsigned)(i + 1), dlStatus);
     Serial.printf("[update] %lu domains so far\n", (unsigned long)c.n);
   }
-  if (!ok || c.n == 0) {
+  // Keep the old list unless every source arrived (or there is no list at all)
+  if (c.n == 0 || (ok < nSrc && dlHadList)) {
     free(buf);
-    if (strncmp(dlStatus, "downloading", 11) == 0) setDl("download failed (check internet)");
-    dlRunning = false; vTaskDelete(nullptr); return;
+    char m[80];
+    snprintf(m, sizeof(m), "update failed (%u of %u lists), old list kept",
+             (unsigned)(nSrc - ok), (unsigned)nSrc);
+    finishTask(m);
+    return;
   }
 
   setDl("sorting %lu domains", (unsigned long)c.n);
@@ -450,46 +509,82 @@ static void downloadTask(void*) {
   uint32_t u = 0;
   for (uint32_t i = 0; i < c.n; i++) if (u == 0 || buf[i] != buf[u - 1]) buf[u++] = buf[i];
 
-  setDl("saving");
-  File f = LittleFS.open(LIST_TMP, "w");
+  // Save next to the old copy when there is room. Otherwise the main loop
+  // deletes the old copy first and saves this one (it is safe in RAM).
+  size_t need = 8 + (size_t)u * 4 + 16 * 1024;
   bool saved = false;
-  if (f) {
-    uint8_t hdr[8] = { 'E', 'H', 'B', '1' };
-    memcpy(hdr + 4, &u, 4);
-    saved = f.write(hdr, 8) == 8 && f.write((uint8_t*)buf, (size_t)u * 4) == (size_t)u * 4;
-    f.close();
+  if (fsFree() >= need) {
+    setDl("saving");
+    File f = LittleFS.open(LIST_TMP, "w");
+    if (f) {
+      uint8_t hdr[8] = { 'E', 'H', 'B', '1' };
+      memcpy(hdr + 4, &u, 4);
+      saved = f.write(hdr, 8) == 8 && f.write((uint8_t*)buf, (size_t)u * 4) == (size_t)u * 4;
+      f.close();
+    }
+    if (!saved) LittleFS.remove(LIST_TMP);
   }
-  if (!saved) LittleFS.remove(LIST_TMP);
 
-  dlBuf = buf; dlInPsram = inPs; dlCount = u;
-  setDl("updated, %lu domains%s", (unsigned long)u, saved ? "" : " (flash full, kept in RAM only)");
+  dlBuf = buf; dlInPsram = inPs; dlCount = u; dlSaveInLoop = !saved;
+  setDl("updated, %lu domains%s", (unsigned long)u, c.n >= cap ? " (list was cut: too big)" : "");
   dlReady = true;                 // main loop swaps it in
   dlRunning = false;
   vTaskDelete(nullptr);
 }
 
 static bool startBlocklistUpdate() {
-  if (dlRunning || dlReady || !WiFi.isConnected()) return false;
+  if (dlRunning || dlReady || dlFailed || !WiFi.isConnected()) return false;
+  lastAutoUpdate = millis();
+  dlHadList = hashCount > 0;
+  switchToFileMode();             // frees PSRAM if a saved copy exists
   dlRunning = true;
   setDl("starting");
-  lastAutoUpdate = millis();
   if (xTaskCreatePinnedToCore(downloadTask, "listdl", 16384, nullptr, 1, nullptr, 0) != pdPASS) {
-    dlRunning = false; setDl("could not start task"); return false;
+    dlRunning = false; setDl("could not start task");
+    if (tempFileMode) { tempFileMode = false; loadBlocklist(); }
+    return false;
   }
   return true;
 }
 
-static void adoptDownloadedList() {     // called from loop() only
+static bool writeListFile(const uint32_t* h, uint32_t n) {
+  File f = LittleFS.open(LIST_PATH, "w");
+  if (!f) return false;
+  uint8_t hdr[8] = { 'E', 'H', 'B', '1' };
+  memcpy(hdr + 4, &n, 4);
+  bool ok = f.write(hdr, 8) == 8 && f.write((const uint8_t*)h, (size_t)n * 4) == (size_t)n * 4;
+  f.close();
+  if (!ok) LittleFS.remove(LIST_PATH);
+  return ok;
+}
+
+static void finishDownload() {          // called from loop() only
+  if (dlFailed) {                       // put the old list back into PSRAM
+    dlFailed = false;
+    if (tempFileMode) { tempFileMode = false; loadBlocklist(); }
+    return;
+  }
   if (!dlReady) return;
   freeList();                           // closes the old file too
-  if (LittleFS.exists(LIST_TMP)) {
+  tempFileMode = false;
+  bool saved;
+  if (!dlSaveInLoop && LittleFS.exists(LIST_TMP)) {
     LittleFS.remove(LIST_PATH);
-    LittleFS.rename(LIST_TMP, LIST_PATH);
+    saved = LittleFS.rename(LIST_TMP, LIST_PATH);
+  } else {
+    Serial.println("[update] flash too full for two copies: replacing the old one");
+    LittleFS.remove(LIST_TMP);
+    LittleFS.remove(LIST_PATH);
+    saved = writeListFile(dlBuf, dlCount);
   }
   hashes = dlBuf; hashCount = dlCount; inPsram = dlInPsram; fileMode = false;
   dlBuf = nullptr; dlReady = false;
   listUpdatedAt = millis();
-  Serial.printf("[update] new blocklist active: %lu domains\n", (unsigned long)hashCount);
+  if (!saved) {
+    setDl("updated, %lu domains (too big for flash: lost on restart)", (unsigned long)hashCount);
+  }
+  Serial.printf("[update] new blocklist active: %lu domains, %s\n", (unsigned long)hashCount,
+                saved ? "saved" : "NOT saved");
 }
 
 // ========================================================= DNS engine =====
@@ -727,6 +822,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
 </div>
 <div class="row"><button onclick="act('/api/pause')">Pause / resume</button>
 <button onclick="act('/api/update')">Update blocklist now</button>
+<button id="au" onclick="act('/api/autoupdate')">Weekly auto-update</button>
 <span class="note" id="dl"></span></div>
 <div class="row"><input id="d" placeholder="test a domain, e.g. doubleclick.net"><button onclick="chk()">Check</button><span id="r"></span></div>
 <h3>Recently blocked</h3><ul id="rec"></ul>
@@ -745,6 +841,7 @@ n.textContent=j.listSize+' ('+j.listStore+')';f.textContent=j.forwarded+' / '+j.
 h.textContent=fmt(j.uptime)+' / '+Math.round(j.heap/1024)+'K';
 st.textContent=j.paused?'PAUSED':'active';st.className=j.paused?'p':'';
 dl.textContent='List: '+j.dl;
+au.textContent='Weekly auto-update: '+(j.auto&&j.autoHours?'ON':'OFF');
 info.textContent='IP '+j.ip+' | Wi-Fi '+j.ssid+' '+j.rssi+' dBm | upstream '+j.upstream+' | fw '+j.fw;
 rec.innerHTML=j.recent.map(x=>'<li>'+x+'</li>').join('')}catch(e){}}
 async function act(u){await fetch(u,{method:'POST'});setTimeout(load,300)}
@@ -761,7 +858,7 @@ static void handleStats() {
   j += ",\"timeouts\":";  j += st.timeouts;
   j += ",\"dropped\":";   j += st.dropped;
   j += ",\"listSize\":";  j += hashCount;
-  j += ",\"listStore\":\""; j += fileMode ? "flash" : (inPsram ? "PSRAM" : "RAM"); j += "\"";
+  j += ",\"listStore\":\""; j += fileMode ? (tempFileMode ? "flash, updating" : "flash") : (inPsram ? "PSRAM" : "RAM"); j += "\"";
   j += ",\"paused\":";    j += paused ? "true" : "false";
   j += ",\"heap\":";      j += ESP.getFreeHeap();
   j += ",\"uptime\":";    j += (uint32_t)(millis() / 1000);
@@ -771,6 +868,8 @@ static void handleStats() {
   j += ",\"rssi\":";      j += WiFi.RSSI();
   j += ",\"fw\":\"";      j += FW_VERSION; j += "\"";
   j += ",\"dl\":\"";      j += dlStatus; j += "\"";
+  j += ",\"auto\":";    j += autoUpdate ? "true" : "false";
+  j += ",\"autoHours\":"; j += (uint32_t)BLOCKLIST_AUTO_UPDATE_HOURS;
   j += ",\"recent\":[";
   for (int i = 0; i < recentCount; i++) {
     int idx = (recentHead - 1 - i + RECENT_N) % RECENT_N;
@@ -795,7 +894,7 @@ static bool uploadAuthorized = false;
 static void handleUploadData() {
   HTTPUpload& up = web.upload();
   if (up.status == UPLOAD_FILE_START) {
-    uploadAuthorized = web.authenticate(WEB_USER, cfg.webPass.c_str()) && !dlRunning;
+    uploadAuthorized = web.authenticate(WEB_USER, cfg.webPass.c_str()) && !dlRunning && !dlReady;
     if (!uploadAuthorized) return;
     freeList();
     LittleFS.remove(LIST_PATH);
@@ -808,10 +907,19 @@ static void handleUploadData() {
 }
 
 static void handleUploadDone() {
-  if (!uploadAuthorized) { web.requestAuthentication(); return; }
+  if (!uploadAuthorized) {
+    if (dlRunning) { web.send(409, "text/html", "<meta http-equiv='refresh' content='4;url=/'>A download is running. Try again in a minute."); return; }
+    web.requestAuthentication(); return;
+  }
+  tempFileMode = false;
   bool ok = loadBlocklist();
+  if (ok && autoUpdate) {          // keep the user's own list: stop the weekly download
+    autoUpdate = false;
+    saveAutoUpdate();
+  }
+  if (ok) setDl("your uploaded list, %lu domains", (unsigned long)hashCount);
   web.send(200, "text/html", ok
-    ? "<meta http-equiv='refresh' content='2;url=/'>Blocklist loaded."
+    ? "<meta http-equiv='refresh' content='4;url=/'>Blocklist loaded. Weekly auto-update is now OFF so your list is kept (turn it on from the dashboard)."
     : "<meta http-equiv='refresh' content='4;url=/'>Upload failed or the file is not a valid blocklist.bin");
 }
 
@@ -831,6 +939,12 @@ static void setupWebNormal() {
     if (!requireAuth()) return;
     bool ok = startBlocklistUpdate();
     web.send(200, "application/json", ok ? "{\"started\":true}" : "{\"started\":false}");
+  });
+  web.on("/api/autoupdate", HTTP_POST, [] {
+    if (!requireAuth()) return;
+    autoUpdate = !autoUpdate;
+    saveAutoUpdate();
+    web.send(200, "application/json", autoUpdate ? "{\"auto\":true}" : "{\"auto\":false}");
   });
   web.on("/api/restart", HTTP_POST, [] {
     if (!requireAuth()) return;
@@ -992,12 +1106,12 @@ void loop() {
   uint32_t now = millis();
   if (now - lastSweep > 250) { lastSweep = now; sweepTimeouts(); }
 
-  adoptDownloadedList();
+  finishDownload();
   // No list yet (first download failed): try again every 10 minutes
   if (hashCount == 0 && !dlRunning && !dlReady && WiFi.isConnected() && now - lastAutoUpdate > 600000UL)
     startBlocklistUpdate();
 #if BLOCKLIST_AUTO_UPDATE_HOURS > 0
-  if (WiFi.isConnected() && now - lastAutoUpdate > BLOCKLIST_AUTO_UPDATE_HOURS * 3600000UL)
+  if (autoUpdate && WiFi.isConnected() && now - lastAutoUpdate > BLOCKLIST_AUTO_UPDATE_HOURS * 3600000UL)
     startBlocklistUpdate();
 #endif
 

@@ -36,14 +36,25 @@
 #define BLOCK_SUBDOMAINS  1    // blocking ads.example.com also blocks x.ads.example.com
 #define BLOCK_TTL         300  // seconds, TTL of the 0.0.0.0 answers
 
-// Blocklist the board downloads by itself (no PC needed).
+// Blocklists the board downloads by itself (no PC needed). They are merged.
 // Any hosts file, plain domain list or adblock "||domain^" list works.
-// Up to 4 sources. They are merged.
+// Total limit: about 350,000 domains (what fits in the 1.5 MB flash copy).
 static const char* const BLOCKLIST_SOURCES[] = {
-  "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+  // HaGeZi Multi PRO: ads, trackers, telemetry, scams (~240,000, updated daily)
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
+  // YouTube ad servers, kboghdady (~16,000)
+  "https://raw.githubusercontent.com/kboghdady/youTube_ads_4_pi-hole/master/youtubelist.txt",
+  // Smart TV ads and tracking, Perflyst (~500)
+  "https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/master/SmartTV.txt",
+
+  // Optional extras: remove the // in front of a line to add it.
+  // "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",             // ~82,000, mostly inside HaGeZi already
+  // "https://raw.githubusercontent.com/jerryn70/GoodbyeAds/master/Extension/GoodbyeAds-YouTube-AdBlock.txt", // ~97,000 YouTube servers
 };
 
-// Download the list again every N hours (0 = only when you press the button).
+// Download the lists again every N hours (0 = never, only the dashboard button).
+// The dashboard can also switch the weekly update ON / OFF without reflashing.
+// Uploading your own blocklist.bin switches it OFF so your list is kept.
 #define BLOCKLIST_AUTO_UPDATE_HOURS  168      // once a week
 
 // Domains that are never blocked (they and all their subdomains).
