@@ -57,11 +57,11 @@ static const uint16_t UPSTREAM_LOCAL_PORT = 53053;
 static const size_t   PKT_MAX             = 1500;
 static const int      PENDING_SLOTS       = 64;
 static const uint32_t PENDING_TIMEOUT_MS  = 2500;
-static const int      RECENT_N            = 20;
 static const char*    LIST_PATH           = "/blocklist.bin";
 static const char*    LIST_TMP            = "/blocklist.tmp";
-static const char*    FW_VERSION          = "S3-2.1";
-static const uint32_t MAX_DOMAINS         = 450000;
+static const char*    FW_VERSION          = "S3-2.2";
+static const uint32_t MAX_DOMAINS         = 450000;   // limit without PSRAM area
+static const uint32_t ARENA_DOMAINS       = 380000;   // fixed PSRAM list area (1.52 MB)
 
 // --------------------------------------------------------------- Globals ----
 WiFiUDP     dnsUdp;    // clients  <-> EspHOLE
@@ -101,8 +101,6 @@ struct Settings {
 
 bool     setupMode = false;
 bool     paused    = false;
-char     recent[RECENT_N][64];
-uint8_t  recentHead = 0, recentCount = 0;
 
 // Blocklist in memory
 uint32_t* hashes    = nullptr;
@@ -111,6 +109,8 @@ bool      fileMode  = false;   // true = binary search directly in flash
 bool      inPsram   = false;
 File      listFile;
 uint32_t  listUpdatedAt = 0;   // millis() of the last successful load
+uint32_t* arena     = nullptr; // fixed PSRAM area for the list, reserved at boot
+uint32_t  arenaCap  = 0;       // domains that fit in the area
 
 // Background download
 volatile bool     dlRunning = false;
@@ -121,6 +121,9 @@ bool              dlHadList = false;
 bool              tempFileMode = false;   // list served from flash during a download
 bool              autoUpdate = true;      // weekly download on/off (saved in flash)
 volatile uint32_t dlCount   = 0;
+volatile bool     dlForce   = false;      // "Replace anyway": skip the size check
+volatile uint32_t dlRejected = 0;         // size of a list refused by the size check
+uint32_t          dlPrevCount = 0;        // list size before the update started
 uint32_t*         dlBuf     = nullptr;
 bool              dlInPsram = false;
 char              dlStatus[80] = "idle";   // written by the download task
@@ -152,19 +155,6 @@ static bool domainMatch(const char* name, const char* d) {
   if (m == 0 || m > n) return false;
   if (strcmp(name + (n - m), d) != 0) return false;
   return n == m || name[n - m - 1] == '.';
-}
-
-static void addRecent(const char* name) {
-  char* dst = recent[recentHead];
-  size_t i = 0;
-  for (; name[i] && i < 63; i++) {
-    char c = name[i];
-    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
-    dst[i] = ok ? c : '?';
-  }
-  dst[i] = 0;
-  recentHead = (recentHead + 1) % RECENT_N;
-  if (recentCount < RECENT_N) recentCount++;
 }
 
 static String htmlEscape(const String& s) {
@@ -247,8 +237,19 @@ static void updateLed() {
 }
 
 // ========================================================== Blocklist =====
+static void reserveArena() {
+  if (!psramFound()) return;
+  for (uint32_t n = ARENA_DOMAINS; n >= 100000; n -= 20000) {
+    arena = (uint32_t*)ps_malloc((size_t)n * 4);
+    if (arena) { arenaCap = n; break; }
+  }
+  Serial.printf("[mem] list area: %lu domains (%lu KB) in PSRAM\n",
+                (unsigned long)arenaCap, (unsigned long)(arenaCap * 4 / 1024));
+}
+
 static void freeList() {
-  if (hashes) { free(hashes); hashes = nullptr; }
+  if (hashes && hashes != arena) free(hashes);
+  hashes = nullptr;
   if (listFile) listFile.close();
   hashCount = 0; fileMode = false; inPsram = false;
 }
@@ -269,11 +270,15 @@ static bool loadBlocklist() {
 
   size_t bytes = (size_t)n * 4;
   void* p = nullptr;
-  if (psramFound()) { p = ps_malloc(bytes); inPsram = (p != nullptr); }
-  if (!p && ESP.getMaxAllocHeap() > bytes + 60000) p = malloc(bytes);
+  if (arena && n <= arenaCap) { p = arena; inPsram = true; }
+  else if (!arena && psramFound()) { p = ps_malloc(bytes); inPsram = (p != nullptr); }
+  if (!p && !arena && ESP.getMaxAllocHeap() > bytes + 60000) p = malloc(bytes);
 
   if (p) {
-    if (f.read((uint8_t*)p, bytes) != bytes) { free(p); f.close(); Serial.println("[list] read error"); return false; }
+    if (f.read((uint8_t*)p, bytes) != bytes) {
+      if (p != arena) free(p);
+      f.close(); Serial.println("[list] read error"); return false;
+    }
     f.close();
     hashes = (uint32_t*)p;
   } else {
@@ -455,7 +460,8 @@ static bool switchToFileMode() {
   bool ok = f.read(hdr, 8) == 8 && memcmp(hdr, "EHB1", 4) == 0;
   if (ok) { memcpy(&n, hdr + 4, 4); ok = (size_t)f.size() == 8 + (size_t)n * 4 && n > 0; }
   if (!ok) { f.close(); return false; }       // no good copy in flash: keep RAM list
-  free(hashes); hashes = nullptr;
+  if (hashes != arena) free(hashes);
+  hashes = nullptr;
   listFile = f; hashCount = n; fileMode = true; inPsram = false;
   tempFileMode = true;
   Serial.printf("[update] serving %lu domains from flash during download\n", (unsigned long)n);
@@ -472,16 +478,22 @@ static void finishTask(const char* msg) {
 static void downloadTask(void*) {
   LittleFS.remove(LIST_TMP);                  // leftover from an interrupted update
 
-  size_t freeBytes = psramFound() ? ESP.getMaxAllocPsram() : ESP.getMaxAllocHeap();
-  size_t margin = psramFound() ? 128 * 1024 : 80 * 1024;
-  uint32_t cap = freeBytes > margin ? (freeBytes - margin) / 4 : 0;
-  if (cap > MAX_DOMAINS) cap = MAX_DOMAINS;
-  if (cap < 1000) { finishTask("not enough memory"); return; }
-
-  uint32_t* buf = psramFound() ? (uint32_t*)ps_malloc(cap * 4) : nullptr;
-  bool inPs = buf != nullptr;
-  if (!buf) buf = (uint32_t*)malloc(cap * 4);
-  if (!buf) { finishTask("not enough memory"); return; }
+  uint32_t* buf = nullptr;
+  uint32_t cap = 0;
+  bool inPs = false;
+  if (arena) {                              // same fixed area every time: never cut by fragmentation
+    buf = arena; cap = arenaCap; inPs = true;
+  } else {
+    size_t freeBytes = psramFound() ? ESP.getMaxAllocPsram() : ESP.getMaxAllocHeap();
+    size_t margin = psramFound() ? 128 * 1024 : 80 * 1024;
+    cap = freeBytes > margin ? (freeBytes - margin) / 4 : 0;
+    if (cap > MAX_DOMAINS) cap = MAX_DOMAINS;
+    if (cap < 1000) { finishTask("not enough memory"); return; }
+    buf = psramFound() ? (uint32_t*)ps_malloc(cap * 4) : nullptr;
+    inPs = buf != nullptr;
+    if (!buf) buf = (uint32_t*)malloc(cap * 4);
+    if (!buf) { finishTask("not enough memory"); return; }
+  }
   Serial.printf("[update] room for %lu domains\n", (unsigned long)cap);
 
   DlCtx c = { buf, cap, 0 };
@@ -496,7 +508,7 @@ static void downloadTask(void*) {
   }
   // Keep the old list unless every source arrived (or there is no list at all)
   if (c.n == 0 || (ok < nSrc && dlHadList)) {
-    free(buf);
+    if (buf != arena) free(buf);
     char m[80];
     snprintf(m, sizeof(m), "update failed (%u of %u lists), old list kept",
              (unsigned)(nSrc - ok), (unsigned)nSrc);
@@ -508,6 +520,19 @@ static void downloadTask(void*) {
   qsort(buf, c.n, 4, cmpU32);
   uint32_t u = 0;
   for (uint32_t i = 0; i < c.n; i++) if (u == 0 || buf[i] != buf[u - 1]) buf[u++] = buf[i];
+
+  // Safety check: a list less than half the current size is probably a
+  // broken download. Keep the current list unless the user insists.
+  if (dlHadList && !dlForce && (uint64_t)u * 2 < dlPrevCount) {
+    if (buf != arena) free(buf);
+    dlRejected = u;
+    char m[96];
+    snprintf(m, sizeof(m), "new list has only %lu domains (current %lu): kept the current list",
+             (unsigned long)u, (unsigned long)dlPrevCount);
+    finishTask(m);
+    return;
+  }
+  dlRejected = 0;
 
   // Save next to the old copy when there is room. Otherwise the main loop
   // deletes the old copy first and saves this one (it is safe in RAM).
@@ -526,17 +551,33 @@ static void downloadTask(void*) {
   }
 
   dlBuf = buf; dlInPsram = inPs; dlCount = u; dlSaveInLoop = !saved;
-  setDl("updated, %lu domains%s", (unsigned long)u, c.n >= cap ? " (list was cut: too big)" : "");
+  if (c.n >= cap) setDl("updated, %lu domains (limit %lu reached: the rest was skipped)",
+                         (unsigned long)u, (unsigned long)cap);
+  else setDl("updated, %lu domains", (unsigned long)u);
   dlReady = true;                 // main loop swaps it in
   dlRunning = false;
   vTaskDelete(nullptr);
 }
 
-static bool startBlocklistUpdate() {
+static bool writeListFile(const uint32_t* h, uint32_t n);
+
+static bool startBlocklistUpdate(bool force = false) {
   if (dlRunning || dlReady || dlFailed || !WiFi.isConnected()) return false;
   lastAutoUpdate = millis();
+  dlForce = force;
+  dlPrevCount = hashCount;
   dlHadList = hashCount > 0;
-  switchToFileMode();             // frees PSRAM if a saved copy exists
+  if (!switchToFileMode() && arena && hashes == arena && hashCount) {
+    // The list lives only in RAM: save it first so blocking can continue
+    // from flash while the area is reused for the download.
+    if (fsFree() >= 8 + (size_t)hashCount * 4 + 16 * 1024 && writeListFile(arena, hashCount))
+      switchToFileMode();
+    if (!fileMode) {              // no flash copy possible: blocking pauses during the download
+      Serial.println("[update] no flash copy: blocking pauses during the download");
+      hashes = nullptr; hashCount = 0; inPsram = false;
+      dlHadList = false;
+    }
+  }
   dlRunning = true;
   setDl("starting");
   if (xTaskCreatePinnedToCore(downloadTask, "listdl", 16384, nullptr, 1, nullptr, 0) != pdPASS) {
@@ -561,7 +602,8 @@ static bool writeListFile(const uint32_t* h, uint32_t n) {
 static void finishDownload() {          // called from loop() only
   if (dlFailed) {                       // put the old list back into PSRAM
     dlFailed = false;
-    if (tempFileMode) { tempFileMode = false; loadBlocklist(); }
+    dlForce = false;
+    if (tempFileMode || hashCount == 0) { tempFileMode = false; loadBlocklist(); }
     return;
   }
   if (!dlReady) return;
@@ -578,7 +620,7 @@ static void finishDownload() {          // called from loop() only
     saved = writeListFile(dlBuf, dlCount);
   }
   hashes = dlBuf; hashCount = dlCount; inPsram = dlInPsram; fileMode = false;
-  dlBuf = nullptr; dlReady = false;
+  dlBuf = nullptr; dlReady = false; dlForce = false;
   listUpdatedAt = millis();
   if (!saved) {
     setDl("updated, %lu domains (too big for flash: lost on restart)", (unsigned long)hashCount);
@@ -653,6 +695,137 @@ static void forwardUpstream(const IPAddress& ip, uint16_t port, size_t len) {
   st.forwarded++;
 }
 
+// ========================================================== Statistics ====
+// Everything the dashboard shows. All in RAM (about 25 KB), except the
+// lifetime totals which are saved in flash every 30 minutes.
+#include <esp_timer.h>
+
+struct Bucket { uint32_t q, b; };
+static Bucket   hist1m[60];          // last hour, 1-minute buckets
+static Bucket   hist5m[288];         // last 24 hours, 5-minute buckets
+static uint32_t cur1m = 0, cur5m = 0;
+
+struct TopEnt { uint32_t h, n; char name[48]; };
+static const int TOP_K = 128;
+static TopEnt topBlocked[TOP_K], topAllowed[TOP_K];
+
+struct DnsClient { uint32_t ip, q, b, last; };
+static const int CLIENT_K = 32;
+static DnsClient clients[CLIENT_K];
+
+struct LogEnt { uint32_t t, ip; uint16_t type; uint8_t blocked; char name[49]; };
+static const int LOG_N = 50;
+static LogEnt qlog[LOG_N];
+static uint8_t logHead = 0, logCount = 0;
+
+static uint32_t typeA = 0, typeAAAA = 0, typeHTTPS = 0, typePTR = 0, typeOther = 0;
+static float    avgUpMs = 0;          // average upstream answer time
+static uint32_t maxUpMs = 0;
+static uint64_t lifeQ0 = 0, lifeB0 = 0;   // totals from before this boot
+static uint32_t lastLifeSave = 0;
+
+static uint32_t uptimeSec() { return (uint32_t)(esp_timer_get_time() / 1000000ULL); }
+
+static void advanceHistory() {
+  uint32_t m1 = (uint32_t)(esp_timer_get_time() / 60000000ULL);
+  uint32_t m5 = m1 / 5;
+  if (m1 - cur1m >= 60) { memset(hist1m, 0, sizeof(hist1m)); cur1m = m1; }
+  while (cur1m < m1) { cur1m++; hist1m[cur1m % 60] = { 0, 0 }; }
+  if (m5 - cur5m >= 288) { memset(hist5m, 0, sizeof(hist5m)); cur5m = m5; }
+  while (cur5m < m5) { cur5m++; hist5m[cur5m % 288] = { 0, 0 }; }
+}
+
+static void cleanName(char* dst, const char* src, size_t max) {
+  size_t i = 0;
+  for (; src[i] && i < max - 1; i++) {
+    char c = src[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+    dst[i] = ok ? c : '?';
+  }
+  dst[i] = 0;
+}
+
+// "Space-saving" top list: keeps the most frequent names in fixed memory
+static void topAdd(TopEnt* t, const char* name) {
+  uint32_t h = fnv1a(name, strlen(name));
+  int minI = 0;
+  for (int i = 0; i < TOP_K; i++) {
+    if (t[i].n && t[i].h == h) { t[i].n++; return; }
+    if (t[i].n < t[minI].n) minI = i;
+  }
+  TopEnt& e = t[minI];
+  e.n = e.n ? e.n + 1 : 1;
+  e.h = h;
+  cleanName(e.name, name, sizeof(e.name));
+}
+
+static void clientAdd(uint32_t ip, bool blocked) {
+  int idx = -1, freeI = -1, oldest = -1;
+  for (int i = 0; i < CLIENT_K; i++) {
+    if (!clients[i].q) { if (freeI < 0) freeI = i; continue; }
+    if (clients[i].ip == ip) { idx = i; break; }
+    if (oldest < 0 || clients[i].last < clients[oldest].last) oldest = i;
+  }
+  if (idx < 0) { idx = freeI >= 0 ? freeI : oldest; clients[idx] = { ip, 0, 0, 0 }; }
+  clients[idx].q++;
+  if (blocked) clients[idx].b++;
+  clients[idx].last = uptimeSec();
+}
+
+static void statQuery(const char* name, uint32_t ip, uint16_t qtype, bool blocked) {
+  advanceHistory();
+  hist1m[cur1m % 60].q++;  hist5m[cur5m % 288].q++;
+  if (blocked) { hist1m[cur1m % 60].b++; hist5m[cur5m % 288].b++; }
+
+  switch (qtype) {
+    case 1:  typeA++; break;
+    case 28: typeAAAA++; break;
+    case 65: typeHTTPS++; break;
+    case 12: typePTR++; break;
+    default: typeOther++; break;
+  }
+  clientAdd(ip, blocked);
+  if (!name || !*name) return;
+  topAdd(blocked ? topBlocked : topAllowed, name);
+
+  LogEnt& e = qlog[logHead];
+  e.t = uptimeSec(); e.ip = ip; e.type = qtype; e.blocked = blocked;
+  cleanName(e.name, name, sizeof(e.name));
+  logHead = (logHead + 1) % LOG_N;
+  if (logCount < LOG_N) logCount++;
+}
+
+static void statAnswer(uint32_t ms) {
+  avgUpMs = avgUpMs == 0 ? ms : avgUpMs * 0.95f + ms * 0.05f;
+  if (ms > maxUpMs) maxUpMs = ms;
+}
+
+static void loadLifetime() {
+  prefs.begin("esphole", true);
+  lifeQ0 = prefs.getULong64("lifeq", 0);
+  lifeB0 = prefs.getULong64("lifeb", 0);
+  prefs.end();
+}
+
+static void saveLifetime() {
+  prefs.begin("esphole", false);
+  prefs.putULong64("lifeq", lifeQ0 + st.queries);
+  prefs.putULong64("lifeb", lifeB0 + st.blocked);
+  prefs.end();
+  lastLifeSave = millis();
+}
+
+static void resetStats() {
+  memset(hist1m, 0, sizeof(hist1m)); memset(hist5m, 0, sizeof(hist5m));
+  memset(topBlocked, 0, sizeof(topBlocked)); memset(topAllowed, 0, sizeof(topAllowed));
+  memset(clients, 0, sizeof(clients)); logHead = logCount = 0;
+  typeA = typeAAAA = typeHTTPS = typePTR = typeOther = 0;
+  avgUpMs = 0; maxUpMs = 0;
+  lifeQ0 = 0; lifeB0 = 0;
+  st = {};
+  saveLifetime();
+}
+
 static bool handleClientPacket() {
   int sz = dnsUdp.parsePacket();
   if (sz <= 0) return false;
@@ -672,10 +845,11 @@ static bool handleClientPacket() {
   if (qend && isBlocked(name)) {
     sendBlocked(rip, rport, qend, qtype);
     st.blocked++;
-    addRecent(name);
+    statQuery(name, (uint32_t)rip, qtype, true);
     blockLedUntil = millis() + 80;
     return true;
   }
+  statQuery(qend ? name : nullptr, (uint32_t)rip, qtype, false);
   forwardUpstream(rip, rport, (size_t)len);
   return true;
 }
@@ -697,6 +871,7 @@ static bool handleUpstreamPacket() {
       dnsUdp.endPacket();
       p.used = false;
       st.answered++;
+      statAnswer(millis() - p.t);
       consecutiveTimeouts = 0;
       break;
     }
@@ -810,71 +985,350 @@ static bool requireAuth() {
 }
 
 // ---- Dashboard
-static const char INDEX_HTML[] PROGMEM = R"HTML(
-<h1>Esp<span>HOLE</span> <small id="st"></small></h1>
-<div class="g">
-<div class="c"><small>Queries</small><b id="q">-</b></div>
-<div class="c"><small>Blocked</small><b id="b">-</b></div>
-<div class="c"><small>Blocked %</small><b id="pc">-</b></div>
-<div class="c"><small>Domains in list</small><b id="n">-</b></div>
-<div class="c"><small>Forwarded / timeouts</small><b id="f">-</b></div>
-<div class="c"><small>Uptime / free RAM</small><b id="h">-</b></div>
-</div>
-<div class="row"><button onclick="act('/api/pause')">Pause / resume</button>
-<button onclick="act('/api/update')">Update blocklist now</button>
-<button id="au" onclick="act('/api/autoupdate')">Weekly auto-update</button>
-<span class="note" id="dl"></span></div>
-<div class="row"><input id="d" placeholder="test a domain, e.g. doubleclick.net"><button onclick="chk()">Check</button><span id="r"></span></div>
-<h3>Recently blocked</h3><ul id="rec"></ul>
-<h3>Settings</h3>
+// ---- Dashboard (self-contained page; charts are drawn in the browser)
+static const char DASH_HTML[] PROGMEM = R"DASH(<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EspHOLE</title>
+<style>
+:root{--bg:#0e1116;--card:#161b22;--line:#262d36;--txt:#e6edf3;--mut:#8b949e;--blk:#ff6b4a;--ok:#3fb950;--alw:#3b6ea5;--warn:#d29922}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:14px}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+header h1{margin:0;font-size:22px;letter-spacing:.2px}header h1 span{color:var(--ok)}
+.pill{padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600;background:#1f3a2a;color:var(--ok)}
+.pill.p{background:#3d2e10;color:var(--warn)}.pill.u{background:#1d2b44;color:#79b8ff}
+header .meta{margin-left:auto;color:var(--mut);font-size:12px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px}
+@media(max-width:860px){.kpis{grid-template-columns:repeat(2,1fr)}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.k small{color:var(--mut);font-size:12px;display:block}
+.k b{display:block;font-size:24px;font-weight:700;margin:2px 0;font-variant-numeric:tabular-nums}
+.k i{font-style:normal;color:var(--mut);font-size:12px}
+.k.hl b{color:var(--blk)}.k.ok b{color:var(--ok)}
+.bar{height:6px;background:#262d36;border-radius:4px;overflow:hidden;margin-top:6px}.bar>div{height:100%;background:var(--ok)}
+.grid{display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-bottom:10px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:10px}
+@media(max-width:860px){.grid,.grid3{grid-template-columns:1fr}}
+h2{font-size:14px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+h2 .sp{margin-left:auto}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;border-radius:0;padding:4px 10px;font-size:12px;background:transparent}
+.seg button.on{background:#263040;color:#fff}
+button,input{font:inherit;color:var(--txt);background:#1c232c;border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+button{cursor:pointer}button:hover{border-color:#3a4552}
+button.pri{background:#1f6f3b;border-color:#1f6f3b}button.dan{background:#6e2a20;border-color:#6e2a20}
+#chart{width:100%;height:220px;display:block}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--mut);margin-top:6px}
+.legend span:before{content:"";display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px;background:var(--c)}
+.tip{position:fixed;pointer-events:none;background:#000d;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:12px;display:none;z-index:9}
+.donut{display:flex;align-items:center;gap:14px}
+.donut svg{width:130px;height:130px;flex:none}
+.types div{display:flex;justify-content:space-between;font-size:12px;margin:3px 0}
+.types em{font-style:normal;color:var(--mut)}
+.tl{list-style:none;margin:0;padding:0}
+.tl li{position:relative;padding:5px 8px;margin:3px 0;border-radius:6px;overflow:hidden;font-size:13px;display:flex;gap:8px}
+.tl li .f{position:absolute;inset:0;opacity:.18;border-radius:6px}
+.tl li span{position:relative;flex:1;word-break:break-all}.tl li b{position:relative;font-variant-numeric:tabular-nums}
+.empty{color:var(--mut);font-size:13px;padding:6px 0}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--mut);font-weight:500;padding:6px;border-bottom:1px solid var(--line)}
+td{padding:5px 6px;border-bottom:1px solid #1d232b;white-space:nowrap}
+td.dm{white-space:normal;word-break:break-all;width:100%}
+@media(max-width:600px){.ty{display:none}th,td{padding:5px 4px}}
+.tag{white-space:nowrap;font-size:11px;padding:1px 7px;border-radius:99px;font-weight:600}
+.tag.b{background:#4a1f17;color:var(--blk)}.tag.a{background:#1a2c42;color:#79b8ff}
+.logbox{max-height:340px;overflow:auto}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0}
+.row input{flex:1;min-width:160px}
+.note{color:var(--mut);font-size:12px}
+.sys div{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #1d232b;font-size:13px}
+.sys div:last-child{border:0}.sys em{font-style:normal;color:var(--mut)}
+a{color:#79b8ff}
+#rej{display:none;background:#3d2e10;border:1px solid #6b4f16;border-radius:8px;padding:8px 10px;margin:8px 0;font-size:13px}
+</style></head><body><div class="wrap">
+<header><h1>Esp<span>HOLE</span></h1><span class="pill" id="pill">...</span>
+<span class="meta" id="meta"></span></header>
+
+<section class="kpis">
+<div class="card k"><small>Queries</small><b id="kQ">-</b><i id="kQs"></i></div>
+<div class="card k hl"><small>Ads and trackers blocked</small><b id="kB">-</b><i id="kBs"></i></div>
+<div class="card k hl"><small>Blocked %</small><b id="kP">-</b><i id="kPs">of all queries since restart</i></div>
+<div class="card k"><small>Queries / minute</small><b id="kM">-</b><i id="kMs"></i></div>
+<div class="card k"><small>Devices (24 h)</small><b id="kD">-</b><i>using EspHOLE</i></div>
+<div class="card k"><small>Upstream answer time</small><b id="kR">-</b><i id="kRs"></i></div>
+<div class="card k ok"><small>Domains in blocklist</small><b id="kL">-</b><div class="bar"><div id="kLb" style="width:0"></div></div><i id="kLs"></i></div>
+<div class="card k ok"><small>Blocked since install</small><b id="kT">-</b><i id="kTs"></i></div>
+</section>
+
+<section class="grid">
+<div class="card"><h2>Queries over time<span class="sp"></span>
+<span class="seg"><button id="r1" class="on" onclick="setRange(1)">Last hour</button><button id="r24" onclick="setRange(24)">24 hours</button></span></h2>
+<svg id="chart" viewBox="0 0 600 220" preserveAspectRatio="none"></svg>
+<div class="legend"><span style="--c:var(--alw)">Allowed</span><span style="--c:var(--blk)">Blocked</span><span id="chs" style="margin-left:auto"></span></div></div>
+<div class="card"><h2>Blocked share (24 h)</h2>
+<div class="donut"><svg viewBox="0 0 42 42" id="donut"></svg><div class="types" id="types" style="flex:1"></div></div>
+<p class="note" id="dnote" style="margin:10px 0 0"></p></div>
+</section>
+
+<section class="grid3">
+<div class="card"><h2>Top blocked domains</h2><ul class="tl" id="tB"></ul></div>
+<div class="card"><h2>Top allowed domains</h2><ul class="tl" id="tA"></ul></div>
+<div class="card"><h2>Top devices</h2><ul class="tl" id="tC"></ul></div>
+</section>
+
+<section class="grid">
+<div class="card"><h2>Query log<span class="sp"></span>
+<span class="seg"><button id="fAll" class="on" onclick="setFilter(0)">All</button><button id="fB" onclick="setFilter(1)">Blocked</button></span></h2>
+<div class="row"><input id="q" placeholder="filter by domain or device" oninput="drawLog()"></div>
+<div class="logbox"><table><thead><tr><th>Ago</th><th>Device</th><th class="ty">Type</th><th>Domain</th><th></th></tr></thead><tbody id="log"></tbody></table></div></div>
+
+<div class="card"><h2>Controls</h2>
+<div class="row"><button class="pri" onclick="act('/api/pause')" id="bP">Pause blocking</button>
+<button onclick="act('/api/update')">Update blocklist now</button></div>
+<div class="row"><button id="au" onclick="act('/api/autoupdate')">Weekly auto-update</button></div>
+<div class="note" id="dl"></div>
+<div id="rej"><span id="rejt"></span><div class="row"><button class="dan" onclick="act('/api/update?force=1')">Replace anyway</button></div></div>
+<h2 style="margin-top:14px">Test a domain</h2>
+<div class="row"><input id="d" placeholder="e.g. googlesyndication.com" onkeydown="if(event.key=='Enter')chk()"><button onclick="chk()">Check</button></div>
+<div class="note" id="r"></div>
+<h2 style="margin-top:14px">System</h2>
+<div class="sys" id="sys"></div>
+<h2 style="margin-top:14px">Settings</h2>
 <div class="row"><a href="/wifi">Wi-Fi, fixed IP and password</a></div>
 <form class="row" method="POST" action="/upload" enctype="multipart/form-data">
 <input type="file" name="f" accept=".bin"><button>Upload my own blocklist.bin</button></form>
-<div class="row"><button onclick="if(confirm('Restart EspHOLE?'))act('/api/restart')">Restart</button>
-<span class="note" id="info"></span></div>
+<div class="row"><button onclick="if(confirm('Reset all statistics to zero?'))act('/api/resetstats')">Reset statistics</button>
+<button class="dan" onclick="if(confirm('Restart EspHOLE?'))act('/api/restart')">Restart</button></div>
+</div>
+</section>
+<div class="tip" id="tip"></div>
+</div>
 <script>
-function fmt(s){let d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'}
-async function load(){try{const j=await(await fetch('/api/stats')).json();
-q.textContent=j.queries;b.textContent=j.blocked;
-pc.textContent=j.queries?(100*j.blocked/j.queries).toFixed(1)+'%':'0%';
-n.textContent=j.listSize+' ('+j.listStore+')';f.textContent=j.forwarded+' / '+j.timeouts;
-h.textContent=fmt(j.uptime)+' / '+Math.round(j.heap/1024)+'K';
-st.textContent=j.paused?'PAUSED':'active';st.className=j.paused?'p':'';
-dl.textContent='List: '+j.dl;
-au.textContent='Weekly auto-update: '+(j.auto&&j.autoHours?'ON':'OFF');
-info.textContent='IP '+j.ip+' | Wi-Fi '+j.ssid+' '+j.rssi+' dBm | upstream '+j.upstream+' | fw '+j.fw;
-rec.innerHTML=j.recent.map(x=>'<li>'+x+'</li>').join('')}catch(e){}}
-async function act(u){await fetch(u,{method:'POST'});setTimeout(load,300)}
-async function chk(){const v=encodeURIComponent(d.value.trim());if(!v)return;
-const j=await(await fetch('/api/check?d='+v)).json();r.textContent=j.blocked?'blocked':'allowed'}
-load();setInterval(load,2000);
-</script></body></html>)HTML";
+const $=id=>document.getElementById(id);
+const N=v=>Number(v||0).toLocaleString();
+const TYPES={1:'A',28:'AAAA',65:'HTTPS',12:'PTR',5:'CNAME',15:'MX',16:'TXT',33:'SRV',64:'SVCB',6:'SOA',2:'NS'};
+let S={},D=null,range=1,filt=0;
+function ago(s){s=Math.max(0,s|0);if(s<60)return s+'s';if(s<3600)return Math.floor(s/60)+'m';if(s<86400)return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';return Math.floor(s/86400)+'d '+Math.floor(s%86400/3600)+'h'}
+function pct(a,b){return b?(100*a/b).toFixed(1)+'%':'0%'}
+function kb(v){return v>1048576?(v/1048576).toFixed(2)+' MB':Math.round(v/1024)+' KB'}
+function hhmm(d){return d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}
+function esc(t){return String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 
+async function loadStats(){try{S=await(await fetch('/api/stats')).json();drawStats()}catch(e){}}
+async function loadDetails(){try{D=await(await fetch('/api/details')).json();drawDetails()}catch(e){}}
+
+function drawStats(){
+ const p=$('pill');
+ if(S.dlBusy){p.textContent='Updating list';p.className='pill u'}
+ else if(S.paused){p.textContent='Paused';p.className='pill p'}
+ else{p.textContent='Active';p.className='pill'}
+ $('meta').textContent=S.ip+' | up '+ago(S.uptime)+' | fw '+S.fw;
+ $('kQ').textContent=N(S.queries);$('kQs').textContent='since restart, '+N(S.lifeQ)+' since install';
+ $('kB').textContent=N(S.blocked);$('kBs').textContent='since restart';
+ $('kP').textContent=pct(S.blocked,S.queries);
+ $('kM').textContent=N(S.qpm);$('kMs').textContent=N(S.bpm)+' blocked in the last minute';
+ $('kD').textContent=N(S.clients);
+ $('kR').textContent=S.avgMs?S.avgMs+' ms':'-';$('kRs').textContent='blocked answers: instant';
+ $('kL').textContent=N(S.listSize);
+ $('kLb').style.width=Math.min(100,100*S.listSize/S.listCap)+'%';
+ $('kLs').textContent=Math.round(100*S.listSize/S.listCap)+'% of '+N(S.listCap)+' | '+S.listStore+(S.listAge?' | loaded '+ago(S.listAge)+' ago':'');
+ $('kT').textContent=N(S.lifeB);$('kTs').textContent=pct(S.lifeB,S.lifeQ)+' of '+N(S.lifeQ)+' queries';
+ $('bP').textContent=S.paused?'Resume blocking':'Pause blocking';
+ $('au').textContent='Weekly auto-update: '+(S.auto&&S.autoHours?'ON':'OFF');
+ $('dl').textContent='List: '+S.dl;
+ $('rej').style.display=S.rejected?'block':'none';
+ $('rejt').textContent='The last download had only '+N(S.rejected)+' domains, less than half of the current list, so it was not used.';
+ const bars=S.rssi>-55?4:S.rssi>-65?3:S.rssi>-75?2:1;
+ $('sys').innerHTML=[
+  ['Wi-Fi',esc(S.ssid)+' ('+S.rssi+' dBm, '+'▮'.repeat(bars)+')'],
+  ['Upstream DNS',S.upstream+' | '+N(S.answered)+' answers, '+N(S.timeouts)+' timeouts'],
+  ['Slowest answer',S.maxMs?S.maxMs+' ms':'-'],
+  ['PSRAM free',kb(S.psFree)+' of '+kb(S.psTotal)],
+  ['RAM free',kb(S.heap)],
+  ['Flash storage',kb(S.fsUsed)+' of '+kb(S.fsTotal)],
+  ['Dropped (busy)',N(S.dropped)]
+ ].map(r=>'<div><em>'+r[0]+'</em><span>'+r[1]+'</span></div>').join('');
+}
+
+function series(){
+ if(!D)return null;
+ const a=range==1?D.m1:D.m5, step=range==1?60:300;
+ const n=a.length, now=Date.now();
+ const valid=Math.min(n,Math.ceil((S.uptime||0)/step)+1);
+ return a.map((v,i)=>({q:v[0],b:v[1],t:new Date(now-(n-1-i)*step*1000),pre:i<n-valid}));
+}
+
+function drawChart(){
+ const s=series();if(!s)return;
+ const W=600,H=220,L=34,B=20,T=8,w=(W-L)/s.length;
+ let max=Math.max(4,...s.map(x=>x.q));const mag=Math.pow(10,Math.floor(Math.log10(max)));max=Math.ceil(max/mag)*mag;
+ let g='';
+ for(let k=0;k<=4;k++){const y=T+(H-B-T)*k/4, v=Math.round(max*(1-k/4));
+  g+='<line x1="'+L+'" x2="'+W+'" y1="'+y+'" y2="'+y+'" stroke="#262d36" stroke-width="1"/>';
+  g+='<text x="'+(L-4)+'" y="'+(y+4)+'" fill="#8b949e" font-size="10" text-anchor="end">'+v+'</text>';}
+ s.forEach((x,i)=>{const X=L+i*w, hq=(H-B-T)*x.q/max, hb=(H-B-T)*x.b/max, bw=Math.max(1,w-(w>4?1:0));
+  if(x.q){g+='<rect x="'+X+'" y="'+(H-B-hq)+'" width="'+bw+'" height="'+(hq-hb)+'" fill="#3b6ea5"/>';
+   g+='<rect x="'+X+'" y="'+(H-B-hb)+'" width="'+bw+'" height="'+hb+'" fill="#ff6b4a"/>';}});
+ const every=range==1?10:36;
+ for(let i=s.length-1;i>=0;i-=every){g+='<text x="'+(L+i*w+w/2)+'" y="'+(H-5)+'" fill="#8b949e" font-size="10" text-anchor="middle">'+hhmm(s[i].t)+'</text>';}
+ $('chart').innerHTML=g;
+ const tq=s.reduce((a,x)=>a+x.q,0), tb=s.reduce((a,x)=>a+x.b,0);
+ $('chs').textContent=N(tq)+' queries, '+N(tb)+' blocked ('+pct(tb,tq)+')';
+}
+
+function drawDetails(){
+ drawChart();
+ const tq=D.m5.reduce((a,x)=>a+x[0],0), tb=D.m5.reduce((a,x)=>a+x[1],0);
+ const f=tq?tb/tq:0, C=2*Math.PI*15.9155;
+ $('donut').innerHTML='<circle cx="21" cy="21" r="15.9155" fill="none" stroke="#3b6ea5" stroke-width="6"/>'+
+  '<circle cx="21" cy="21" r="15.9155" fill="none" stroke="#ff6b4a" stroke-width="6" stroke-dasharray="'+(f*100)+' '+(100-f*100)+'" stroke-dashoffset="25"/>'+
+  '<text x="21" y="22" text-anchor="middle" fill="#e6edf3" font-size="7" font-weight="700">'+(f*100).toFixed(0)+'%</text>'+
+  '<text x="21" y="28" text-anchor="middle" fill="#8b949e" font-size="3.2">blocked</text>';
+ const ty=D.types, tt=Object.values(ty).reduce((a,b)=>a+b,0);
+ $('types').innerHTML='<div><b>Query types</b></div>'+Object.entries(ty).map(([k,v])=>'<div><em>'+k+'</em><span>'+N(v)+' ('+pct(v,tt)+')</span></div>').join('');
+ $('dnote').textContent=N(tb)+' of '+N(tq)+' queries blocked in the last 24 hours (since restart if shorter).';
+ list('tB',D.topBlocked.map(x=>[x[0],x[1]]),'#ff6b4a','No blocked domains yet');
+ list('tA',D.topAllowed.map(x=>[x[0],x[1]]),'#3b6ea5','No queries yet');
+ list('tC',D.clients.map(x=>[x[0]+'  ('+pct(x[2],x[1])+' blocked)',x[1]]),'#3fb950','No devices yet');
+ drawLog();
+}
+
+function list(id,rows,col,empty){
+ if(!rows.length){$(id).innerHTML='<li class="empty">'+empty+'</li>';return}
+ const m=rows[0][1]||1;
+ $(id).innerHTML=rows.map(r=>'<li><div class="f" style="background:'+col+';width:'+(100*r[1]/m)+'%"></div><span>'+esc(r[0])+'</span><b>'+N(r[1])+'</b></li>').join('');
+}
+
+function drawLog(){
+ if(!D)return;const q=$('q').value.trim().toLowerCase();
+ const rows=D.log.filter(e=>(!filt||e[3])&&(!q||e[4].includes(q)||e[1].includes(q)));
+ $('log').innerHTML=rows.length?rows.map(e=>'<tr><td>'+ago(e[0])+'</td><td>'+(innerWidth<600?'.'+e[1].split('.').pop():e[1])+'</td><td class="ty">'+(TYPES[e[2]]||e[2])+'</td><td class="dm">'+esc(e[4])+'</td><td>'+(e[3]?'<span class="tag b">blocked</span>':'<span class="tag a">allowed</span>')+'</td></tr>').join(''):'<tr><td colspan="5" class="empty">Nothing yet</td></tr>';
+}
+
+function setRange(r){range=r;$('r1').className=r==1?'on':'';$('r24').className=r==24?'on':'';drawChart()}
+function setFilter(f){filt=f;$('fAll').className=f?'':'on';$('fB').className=f?'on':'';drawLog()}
+async function act(u){const r=await fetch(u,{method:'POST'});if(r.status==401)alert('Please log in (user admin) and try again.');setTimeout(()=>{loadStats();loadDetails()},400)}
+async function chk(){const v=$('d').value.trim();if(!v)return;const j=await(await fetch('/api/check?d='+encodeURIComponent(v))).json();
+ $('r').innerHTML=esc(v)+': '+(j.blocked?'<span class="tag b">blocked</span>':'<span class="tag a">allowed</span>')}
+const tip=$('tip');
+$('chart').addEventListener('pointermove',ev=>{const s=series();if(!s)return;const r=ev.currentTarget.getBoundingClientRect();
+ const L=34*r.width/600, i=Math.floor((ev.clientX-r.left-L)/((r.width-L)/s.length));if(i<0||i>=s.length){tip.style.display='none';return}
+ const x=s[i];tip.innerHTML='<b>'+hhmm(x.t)+'</b><br>'+N(x.q)+' queries<br>'+N(x.b)+' blocked ('+pct(x.b,x.q)+')';
+ tip.style.display='block';tip.style.left=Math.min(ev.clientX+12,innerWidth-150)+'px';tip.style.top=(ev.clientY-60)+'px'});
+$('chart').addEventListener('pointerleave',()=>tip.style.display='none');
+loadStats().then(loadDetails);
+setInterval(()=>{if(!document.hidden)loadStats()},2000);
+setInterval(()=>{if(!document.hidden)loadDetails()},5000);
+</script></body></html>
+)DASH";
+
+static void jsonU64(String& j, uint64_t v) {
+  char b[24]; snprintf(b, sizeof(b), "%llu", (unsigned long long)v); j += b;
+}
+
+// Fast-changing numbers, polled every 2 seconds
 static void handleStats() {
-  String j; j.reserve(2200);
+  advanceHistory();
+  uint32_t up = uptimeSec();
+  uint32_t active = 0;
+  for (int i = 0; i < CLIENT_K; i++) if (clients[i].q && up - clients[i].last < 86400) active++;
+  const Bucket& lastMin = hist1m[(cur1m + 59) % 60];        // previous full minute
+
+  String j; j.reserve(1400);
   j += "{\"queries\":";   j += st.queries;
   j += ",\"blocked\":";   j += st.blocked;
   j += ",\"forwarded\":"; j += st.forwarded;
+  j += ",\"answered\":";  j += st.answered;
   j += ",\"timeouts\":";  j += st.timeouts;
   j += ",\"dropped\":";   j += st.dropped;
+  j += ",\"lifeQ\":";     jsonU64(j, lifeQ0 + st.queries);
+  j += ",\"lifeB\":";     jsonU64(j, lifeB0 + st.blocked);
+  j += ",\"qpm\":";       j += lastMin.q;
+  j += ",\"bpm\":";       j += lastMin.b;
+  j += ",\"clients\":";   j += active;
+  j += ",\"avgMs\":";     j += (uint32_t)(avgUpMs + 0.5f);
+  j += ",\"maxMs\":";     j += maxUpMs;
   j += ",\"listSize\":";  j += hashCount;
+  j += ",\"listCap\":";   j += arena ? arenaCap : MAX_DOMAINS;
   j += ",\"listStore\":\""; j += fileMode ? (tempFileMode ? "flash, updating" : "flash") : (inPsram ? "PSRAM" : "RAM"); j += "\"";
+  j += ",\"listAge\":";   j += hashCount ? (uint32_t)((millis() - listUpdatedAt) / 1000) : 0;
   j += ",\"paused\":";    j += paused ? "true" : "false";
   j += ",\"heap\":";      j += ESP.getFreeHeap();
-  j += ",\"uptime\":";    j += (uint32_t)(millis() / 1000);
+  j += ",\"psFree\":";    j += ESP.getFreePsram();
+  j += ",\"psTotal\":";   j += ESP.getPsramSize();
+  j += ",\"fsUsed\":";    j += (uint32_t)LittleFS.usedBytes();
+  j += ",\"fsTotal\":";   j += (uint32_t)LittleFS.totalBytes();
+  j += ",\"uptime\":";    j += up;
   j += ",\"upstream\":\""; j += upstreams[upIdx].toString(); j += "\"";
   j += ",\"ip\":\"";      j += WiFi.localIP().toString(); j += "\"";
   j += ",\"ssid\":\"";    j += htmlEscape(WiFi.SSID()); j += "\"";
   j += ",\"rssi\":";      j += WiFi.RSSI();
   j += ",\"fw\":\"";      j += FW_VERSION; j += "\"";
   j += ",\"dl\":\"";      j += dlStatus; j += "\"";
-  j += ",\"auto\":";    j += autoUpdate ? "true" : "false";
+  j += ",\"dlBusy\":";    j += (dlRunning || dlReady) ? "true" : "false";
+  j += ",\"rejected\":";  j += (uint32_t)dlRejected;
+  j += ",\"auto\":";      j += autoUpdate ? "true" : "false";
   j += ",\"autoHours\":"; j += (uint32_t)BLOCKLIST_AUTO_UPDATE_HOURS;
-  j += ",\"recent\":[";
-  for (int i = 0; i < recentCount; i++) {
-    int idx = (recentHead - 1 - i + RECENT_N) % RECENT_N;
+  j += "}";
+  web.send(200, "application/json", j);
+}
+
+static void topJson(String& j, const TopEnt* t, int n) {
+  bool used[TOP_K] = { false };
+  j += "[";
+  for (int k = 0; k < n; k++) {
+    int best = -1;
+    for (int i = 0; i < TOP_K; i++)
+      if (!used[i] && t[i].n && (best < 0 || t[i].n > t[best].n)) best = i;
+    if (best < 0) break;
+    used[best] = true;
+    if (k) j += ",";
+    j += "[\""; j += t[best].name; j += "\","; j += t[best].n; j += "]";
+  }
+  j += "]";
+}
+
+// Charts, top lists and the query log, polled every 5 seconds
+static void handleDetails() {
+  advanceHistory();
+  String j; j.reserve(12000);
+  j += "{\"m1\":[";
+  for (int i = 0; i < 60; i++) {
+    const Bucket& b = hist1m[(cur1m + 1 + i) % 60];
     if (i) j += ",";
-    j += "\""; j += recent[idx]; j += "\"";
+    j += "["; j += b.q; j += ","; j += b.b; j += "]";
+  }
+  j += "],\"m5\":[";
+  for (int i = 0; i < 288; i++) {
+    const Bucket& b = hist5m[(cur5m + 1 + i) % 288];
+    if (i) j += ",";
+    j += "["; j += b.q; j += ","; j += b.b; j += "]";
+  }
+  j += "],\"types\":{\"A\":"; j += typeA; j += ",\"AAAA\":"; j += typeAAAA;
+  j += ",\"HTTPS\":"; j += typeHTTPS; j += ",\"PTR\":"; j += typePTR; j += ",\"other\":"; j += typeOther;
+  j += "},\"topBlocked\":"; topJson(j, topBlocked, 10);
+  j += ",\"topAllowed\":";  topJson(j, topAllowed, 10);
+
+  j += ",\"clients\":[";
+  bool used[CLIENT_K] = { false };
+  for (int k = 0; k < 10; k++) {
+    int best = -1;
+    for (int i = 0; i < CLIENT_K; i++)
+      if (!used[i] && clients[i].q && (best < 0 || clients[i].q > clients[best].q)) best = i;
+    if (best < 0) break;
+    used[best] = true;
+    if (k) j += ",";
+    j += "[\""; j += IPAddress(clients[best].ip).toString(); j += "\",";
+    j += clients[best].q; j += ","; j += clients[best].b; j += "]";
+  }
+  uint32_t up = uptimeSec();
+  j += "],\"log\":[";
+  for (int i = 0; i < logCount; i++) {
+    const LogEnt& e = qlog[(logHead - 1 - i + LOG_N) % LOG_N];
+    if (i) j += ",";
+    j += "["; j += up - e.t; j += ",\""; j += IPAddress(e.ip).toString(); j += "\",";
+    j += e.type; j += ","; j += e.blocked ? 1 : 0; j += ",\""; j += e.name; j += "\"]";
   }
   j += "]}";
   web.send(200, "application/json", j);
@@ -924,11 +1378,14 @@ static void handleUploadDone() {
 }
 
 static void setupWebNormal() {
-  web.on("/", HTTP_GET, [] {
-    String h = pageHead("EspHOLE"); h += FPSTR(INDEX_HTML);
-    web.send(200, "text/html", h);
-  });
+  web.on("/", HTTP_GET, [] { web.send_P(200, "text/html", DASH_HTML); });
   web.on("/api/stats", HTTP_GET, handleStats);
+  web.on("/api/details", HTTP_GET, handleDetails);
+  web.on("/api/resetstats", HTTP_POST, [] {
+    if (!requireAuth()) return;
+    resetStats();
+    web.send(200, "application/json", "{\"ok\":true}");
+  });
   web.on("/api/check", HTTP_GET, handleCheck);
   web.on("/api/pause", HTTP_POST, [] {
     if (!requireAuth()) return;
@@ -937,7 +1394,7 @@ static void setupWebNormal() {
   });
   web.on("/api/update", HTTP_POST, [] {
     if (!requireAuth()) return;
-    bool ok = startBlocklistUpdate();
+    bool ok = startBlocklistUpdate(web.arg("force") == "1");
     web.send(200, "application/json", ok ? "{\"started\":true}" : "{\"started\":false}");
   });
   web.on("/api/autoupdate", HTTP_POST, [] {
@@ -949,6 +1406,7 @@ static void setupWebNormal() {
   web.on("/api/restart", HTTP_POST, [] {
     if (!requireAuth()) return;
     web.send(200, "application/json", "{\"ok\":true}");
+    saveLifetime();
     delay(500); ESP.restart();
   });
   web.on("/wifi", HTTP_GET, [] {
@@ -1051,6 +1509,7 @@ static void pollButton() {
     btnLongDone = true;
     Serial.println("[btn] forgetting Wi-Fi, restarting in setup mode");
     forgetWifi();
+    saveLifetime();
     setRgb(0, sc(255), sc(255));
     delay(800);
     ESP.restart();
@@ -1069,8 +1528,10 @@ void setup() {
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   setRgb(0, 0, 0);
 
+  reserveArena();                 // first, before PSRAM gets fragmented
   if (!LittleFS.begin(true)) Serial.println("[fs] LittleFS mount failed (check Partition Scheme)");
   loadSettings();
+  loadLifetime();
   loadBlocklist();
 
   if (!connectWiFi()) { startSetupMode(); return; }
@@ -1121,6 +1582,9 @@ void loop() {
   } else {
     wifiLostAt = 0;
   }
+
+  if (millis() - lastLifeSave > 30UL * 60UL * 1000UL) saveLifetime();
+  advanceHistory();
 
   pollButton();
   updateLed();

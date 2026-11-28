@@ -171,7 +171,8 @@ Use this path if you want to change `config.h` (blocklist sources, allowlist, up
 6. Click **Upload** (the right-arrow button). The board switches to download mode by itself. If it hangs on `Connecting....`, hold **BOOT**, tap **RST**, then release **BOOT**.
 7. Open **Tools > Serial Monitor** at **115200** baud and press **RST**. You should see:
    ```
-   EspHOLE S3-2.1 starting
+   EspHOLE S3-2.2 starting
+   [mem] list area: 380000 domains (1484 KB) in PSRAM
    [hw] PSRAM found (about 2000 KB free), flash 8 MB
    [setup] join Wi-Fi "EspHOLE-Setup" (password esphole123), then open http://192.168.4.1
    ```
@@ -239,6 +240,7 @@ You don't need to do anything here. On the first start with internet access, Esp
 **Weekly update.** Every week it downloads the lists again. You can also press **Update blocklist now** on the dashboard at any time.
 - Blocking keeps working during the update: the board answers from the saved copy in flash while the new list downloads.
 - If any list fails to download, the **old list is kept** and nothing changes.
+- **Safety check:** if the new list is less than half the size of the current one (for example 35,000 instead of 255,000), the board keeps the current list. The dashboard shows a yellow note with a **Replace anyway** button, for when you really want the smaller list.
 - With no list at all, it retries every 10 minutes.
 - The dashboard button **Weekly auto-update: ON / OFF** turns the weekly download on or off. The setting is kept after a restart.
 
@@ -295,7 +297,7 @@ On some ISP routers the DNS field is locked. If yours is, use Option 2.
    nslookup googlesyndication.com 192.168.1.53
    ```
    The answer should be `0.0.0.0`. Then run `nslookup google.com 192.168.1.53`, which should give a normal address.
-4. Browse a few news sites. On the dashboard, **Blocked** and **Recently blocked** start counting, and the LED flashes red on each block.
+4. Browse a few news sites. On the dashboard, **Blocked**, the chart and **Top blocked domains** start filling, and the LED flashes red on each block.
 
 `esphole.local` works on Windows 10/11, macOS, iPhone and most Linux systems. Some Android phones don't support `.local` names, so use the IP there.
 
@@ -328,19 +330,50 @@ If the LED never lights at all, some boards need the tiny **"RGB"** solder pad b
 
 ### Dashboard (`http://esphole.local`)
 
-| Item | What it does |
+![EspHOLE dashboard](docs/dashboard_preview.png)
+
+*Preview with sample data. It works on phones too: the cards stack into two columns.*
+
+**KPI cards** (update every 2 seconds)
+
+| Card | What it tells you |
 |---|---|
-| Queries / Blocked / Blocked % | Live counters since the last restart |
-| Domains in list | Size of the blocklist, and where it is stored (PSRAM; "flash, updating" during a download) |
-| Forwarded / timeouts | Lookups sent to Cloudflare / Quad9 |
-| Pause / resume | Same as a short press on BOOT |
+| Queries | Lookups since the last restart, and since install |
+| Ads and trackers blocked | Blocked lookups since the last restart |
+| Blocked % | Share of all lookups that were blocked |
+| Queries / minute | Lookups in the last full minute, and how many were blocked |
+| Devices (24 h) | Phones, PCs and TVs that used EspHOLE in the last 24 hours |
+| Upstream answer time | Average time Cloudflare / Quad9 takes to answer. Blocked answers are instant. |
+| Domains in blocklist | List size, how full the list area is (limit 380,000), where it is stored and when it was loaded |
+| Blocked since install | Total blocked since the first start. Saved in flash every 30 minutes, so it survives restarts. |
+
+**Charts and lists** (update every 5 seconds)
+
+| Panel | What it shows |
+|---|---|
+| Queries over time | Stacked bars: allowed (blue) and blocked (orange). **Last hour** = 1-minute bars, **24 hours** = 5-minute bars. Hover or tap a bar for its numbers. |
+| Blocked share (24 h) | Donut with the blocked percentage, plus query types (A = IPv4, AAAA = IPv6, HTTPS, PTR) |
+| Top blocked domains | The 10 most blocked names: shows which apps and devices try to track you most |
+| Top allowed domains | The 10 most used normal names |
+| Top devices | The 10 busiest devices (by IP address), with their blocked % |
+| Query log | The last 50 lookups: how long ago, device, type, domain, blocked or allowed. Filter by **Blocked**, or type a domain or IP. |
+| System | Wi-Fi signal, upstream DNS health, slowest answer, free PSRAM / RAM, flash storage |
+
+**Controls**
+
+| Button | What it does |
+|---|---|
+| Pause / Resume blocking | Same as a short press on BOOT |
 | Update blocklist now | Downloads the lists again |
 | Weekly auto-update: ON / OFF | Turns the weekly download on or off (kept after a restart) |
+| Replace anyway | Appears only after the safety check refused a much smaller list |
 | Test a domain | Checks whether a name is on the blocklist |
-| Recently blocked | The last 20 blocked names |
 | Wi-Fi, fixed IP and password | Change network, IP or dashboard password |
 | Upload my own blocklist.bin | Load a list made with `gen_blocklist.py` (replaces the current list and turns weekly auto-update OFF) |
-| Restart | Restarts the board |
+| Reset statistics | Sets all counters, charts and top lists to zero (including "since install") |
+| Restart | Restarts the board (totals are saved first) |
+
+All statistics except "since install" start from zero after a restart or power cut. The board has no clock: the chart's time labels come from your phone or PC.
 
 Viewing the dashboard is open to anyone on your network. **Buttons that change something ask for user `admin` and your dashboard password.**
 
@@ -379,7 +412,13 @@ Your Wi-Fi, fixed IP, dashboard password and saved blocklist are kept.
 2. Open <https://espressif.github.io/esptool-js/>, click **Connect** and pick the CH343 port.
 3. **Don't press Erase Flash.**
 4. Flash Address `0x0`, choose the file, click **Program**.
-5. Press **RST**. The dashboard footer shows the new version (`fw S3-2.1`).
+5. Press **RST**. The top right of the dashboard shows the new version (`fw S3-2.2`).
+
+Changes in **S3-2.2**:
+- New dashboard: 8 KPI cards, a queries-over-time chart (last hour / 24 hours), blocked-share donut, query types, top blocked and allowed domains, top devices, a searchable query log and a system panel.
+- "Blocked since install" total, saved in flash.
+- Fixed *list was cut: too big*: the board now reserves one fixed 1.5 MB list area at startup and reuses it for every update. Memory splitting up over time can't cut the list any more. Limit: 380,000 domains.
+- Safety check: a downloaded list less than half the current size is refused, with a **Replace anyway** button.
 
 Changes in **S3-2.1**:
 - Fixed *flash full, kept in RAM only*: when flash has no room for two copies, the old copy is replaced, so the new list is always saved.
@@ -404,6 +443,10 @@ Changes in **S3-2.1**:
 | LED purple for a long time | No internet from the board, or GitHub is blocked. Check the dashboard's *List* status line, then press **Update blocklist now**. |
 | Dashboard: *update failed (1 of 3 lists), old list kept* | One list server didn't answer. Nothing was lost. Press **Update blocklist now** later. |
 | Dashboard: *flash full, kept in RAM only* | Fixed in firmware S3-2.1: flash the new `EspHOLE_S3_full_0x0.bin` (see [Updating the firmware](#updating-the-firmware)). |
+| Dashboard: *list was cut: too big* | Fixed in firmware S3-2.2 (fixed list area). Flash the new `EspHOLE_S3_full_0x0.bin`. |
+| Dashboard: *limit 380000 reached: the rest was skipped* | Your sources add up to more than 380,000 domains. Remove a source in `config.h`. |
+| Dashboard: yellow note *new list has only ... kept the current list* | The download was much smaller than your current list, probably a broken source. Wait and press **Update blocklist now** again, or press **Replace anyway** if you really want it. |
+| Counters went back to zero | Normal after a restart or power cut. "Blocked since install" is kept (saved every 30 minutes). |
 | Dashboard: *too big for flash: lost on restart* | The list is over about 350,000 domains. Remove a source in `config.h`, or upload a smaller list. |
 | My uploaded list disappeared | The weekly update replaced it. Upload again: this now switches Weekly auto-update OFF so it stays. |
 | Dashboard works but nothing is blocked | The device isn't using EspHOLE for DNS. Check Step 5, and turn off browser *secure DNS* and Android *Private DNS*. |
@@ -418,7 +461,7 @@ Changes in **S3-2.1**:
 
 | Item | Value |
 |---|---|
-| Blocklist in PSRAM | Up to 450,000 domains (2 MB PSRAM) |
+| Blocklist in PSRAM | Up to 380,000 domains (fixed 1.5 MB area reserved at startup) |
 | Blocklist copy in flash | Up to about 350,000 domains (1.5 MB LittleFS) |
 | Default lists (HaGeZi PRO + YouTube + SmartTV) | About 256,000 domains (~1 MB) |
 | Firmware size | 1.24 MB of the 3.3 MB app partition |
@@ -439,6 +482,7 @@ Security notes:
 
 - Compiled with **Arduino-ESP32 4.0.0** for *ESP32S3 Dev Module* (8 MB flash, QSPI PSRAM, *8M with spiffs*), with zero warnings at `-Wall`. The prebuilt `.bin` files come from that build.
 - The on-board list parser was tested against the live StevenBlack hosts file, and gives **exactly the same 81,682 domains** as `tools/gen_blocklist.py`. Uploaded and downloaded lists therefore behave the same.
+- Firmware S3-2.2: the statistics code (history buckets, top lists, device table, query log) was unit-tested on a PC with memory and undefined-behaviour checkers. The dashboard was checked in desktop and phone layouts with sample data.
 - Firmware S3-2.1: the parser was run on the three default lists (HaGeZi PRO, kboghdady YouTube, Perflyst SmartTV) and gives **255,860 unique domains (999 KB)**, which fits PSRAM and flash. It also confirmed that `youtube.com`, `www.youtube.com` and `googlevideo.com` are not blocked.
 - The DNS engine and dashboard come from the original EspHOLE build.
 
