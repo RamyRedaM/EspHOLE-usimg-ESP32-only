@@ -4,6 +4,20 @@
 
 EspHOLE is a small DNS server. Every phone, PC and TV in your home asks it for the address of every website. Ad and tracker names get the answer `0.0.0.0`, so they never load. Every other name is passed to Cloudflare (1.1.1.1), with Quad9 (9.9.9.9) as backup.
 
+## The real thing: zero soldering, just the ESP32
+
+![EspHOLE running on a real ESP32-S3 board, with its live dashboard](docs/real_build.jpg)
+
+*A real EspHOLE at work. On the right: the ESP32-S3 board hanging from its single USB-C cable, with the green status light on. No soldering, no wires, no extra parts. On the screen: the live dashboard, 5 minutes after start, with **255,181 ad and tracker domains** loaded and **28% of all lookups already blocked**.*
+
+- **Hardware:** one ESP32-S3 board and one USB-C cable. That's all.
+- **Blocks** ads, trackers, telemetry and Smart TV spying for every device in your home.
+- **Dashboard:** tracks everything live. Queries, blocked %, a timeline chart, top blocked domains, top devices, a full query log and more.
+
+---
+
+### How it is connected
+
 ![EspHOLE S3 schematic](docs/EspHOLE_S3_schematic.png)
 
 ---
