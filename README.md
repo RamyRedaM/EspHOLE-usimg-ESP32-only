@@ -525,4 +525,13 @@ Security notes:
 
 ## License
 
-MIT. Free to use, change and share.
+Copyright (C) 2026 Ramy Reda
+
+EspHOLE is free software, released under the **GNU General Public License v3.0** (GPL-3.0-or-later). See [LICENSE](LICENSE) for the full text.
+
+In plain words:
+- You can use it, study it, change it and share it, including commercially.
+- If you share it or a changed version (source or firmware `.bin`), you must also share the full source code under the same GPL-3.0 license, and keep the copyright and license notices.
+- It comes with **no warranty**.
+
+The blocklists the board downloads (HaGeZi, kboghdady, Perflyst, StevenBlack and others) belong to their own authors and keep their own licenses.
