@@ -2,3 +2,5 @@ tools/data/
 __pycache__/
 *.pyc
 build/
+tests/host_tests
+tests/build_ehb2
