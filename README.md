@@ -4,27 +4,28 @@
 
 EspHOLE is a small DNS server. Every phone, PC and TV in your home asks it for the address of every website. Ad and tracker names get the answer `0.0.0.0`, so they never load. Every other name is passed to Cloudflare (1.1.1.1), with Quad9 (9.9.9.9) as backup.
 
-## The real thing: zero soldering, just the ESP32
+**Latest firmware: S3-3.0** (December 2026)
 
-![EspHOLE running on a real ESP32-S3 board, with its live dashboard](docs/real_build.jpg)
+## Download
 
-*A real EspHOLE at work. On the right: the ESP32-S3 board hanging from its single USB-C cable, with the green status light on. No soldering, no wires, no extra parts. On the screen: the live dashboard, 5 minutes after start, with **255,181 ad and tracker domains** loaded and **28% of all lookups already blocked** (firmware S3-2.2).*
+| File | Use it for | How |
+|---|---|---|
+| **[EspHOLE_S3_full_0x0.bin](https://github.com/RamyRedaM/EspHOLE-using-ESP32-only/raw/main/firmware/bin/EspHOLE_S3_full_0x0.bin)** | **New install**, or upgrading from S3-2.x | USB, web flasher, address `0x0` |
+| **[esphole_app_0x10000.bin](https://github.com/RamyRedaM/EspHOLE-using-ESP32-only/raw/main/firmware/bin/esphole_app_0x10000.bin)** | **Updates from S3-3.0 onwards** | Dashboard > Firmware update (over Wi-Fi) |
+| [SHA256SUMS.txt](https://github.com/RamyRedaM/EspHOLE-using-ESP32-only/raw/main/firmware/bin/SHA256SUMS.txt) | Checking the downloads (optional) | Any SHA-256 tool |
+| [Source code (ZIP)](https://github.com/RamyRedaM/EspHOLE-using-ESP32-only/archive/refs/heads/main.zip) | Building it yourself in Arduino IDE | See [Path B](#path-b-arduino-ide-build-from-source) |
 
-- **Hardware:** one ESP32-S3 board and one USB-C cable. That's all.
-- **Blocks** ads, trackers, telemetry and Smart TV spying for every device in your home.
-- **Dashboard:** tracks everything live. Queries, blocked %, a timeline chart, top blocked domains, top devices with names, a full query log, one-tap Allow / Block, and firmware updates over Wi-Fi.
+Web flasher (Chrome or Edge, nothing to install): **<https://espressif.github.io/esptool-js/>**
 
 ---
 
 ## What's new in S3-3.0
 
-The biggest update so far: faster, safer and harder to get around. Every function was reviewed, see the [full audit](docs/AUDIT_S3-3.0.md).
-
 | New feature | What it means for you |
 |---|---|
-| **DNS in its own task** | Lookups never wait for the dashboard. No more "Dropped" packets or 2-second answers when the board is busy. |
+| **Faster DNS** | Lookups run in their own task and never wait for the dashboard. No more dropped lookups or slow answers when the board is busy. |
 | **DNS cache** | Repeated lookups are answered instantly from memory (often 40 to 50% of all traffic). New card: *Answered instantly*. |
-| **Zero wrong blocks** | New list format with 46-bit fingerprints: 0 wrong blocks in 2 million test lookups (the old format had 154). |
+| **No wrong blocks** | New list format: normal websites are no longer blocked by mistake. |
 | **More lists, fewer bypasses** | StevenBlack and the HaGeZi DoH list added (3,600 encrypted-DNS servers that apps use to sneak past). About 313,000 domains. |
 | **IPv6** | EspHOLE answers over IPv6 too, so devices can't leak around it. |
 | **Real 4 AM schedule** | Internet time: the list updates every 7 days at 4 AM your time, even after restarts. The dashboard shows the last and next update. |
@@ -54,6 +55,41 @@ The biggest update so far: faster, safer and harder to get around. Every functio
 
 ---
 
+## How to install
+
+Pick the line that fits you:
+
+| You have | Do this | Your settings |
+|---|---|---|
+| **A new board** | Full install below (steps 1 to 6) | - |
+| **EspHOLE S3-2.x** | Flash `EspHOLE_S3_full_0x0.bin` over USB, **without** Erase Flash | Kept |
+| **EspHOLE S3-3.0 or later** | Dashboard > *Firmware update* > choose `esphole_app_0x10000.bin` > **Install** | Kept |
+
+**New board, in short** (full details in [Steps 1 to 6](#5-step-1-install-the-usb-driver)):
+
+1. **Driver:** plug the board's **COM** port into your PC. On Windows, install the CH343 driver if no COM port appears.
+2. **Flash:** open the [web flasher](https://espressif.github.io/esptool-js/) in Chrome or Edge, click **Connect**, pick the CH343 port, click **Erase Flash**, then flash **`EspHOLE_S3_full_0x0.bin`** at address **`0x0`** and press **RST** on the board.
+3. **Wi-Fi:** the LED blinks cyan. On your phone, join **`EspHOLE-Setup`** (password `esphole123`). Open `http://192.168.4.1`, pick your home Wi-Fi, set a dashboard password and save.
+4. **Wait:** the LED turns green and the blocklist downloads by itself (about 2 to 4 minutes).
+5. **Router:** set the router's DNS server to EspHOLE's IP (shown in the dashboard), so every device is protected.
+6. **Open the dashboard:** `http://esphole.local` (user `admin`, your password).
+
+**Upgrading from S3-2.x:**
+1. Open the [web flasher](https://espressif.github.io/esptool-js/), click **Connect** and pick the CH343 port.
+2. **Don't press Erase Flash** (it keeps your Wi-Fi and settings).
+3. Flash **`EspHOLE_S3_full_0x0.bin`** at address **`0x0`**, click **Program**, then press **RST**.
+4. The dashboard shows `fw S3-3.0` at the top right. About 2 minutes later the board downloads the lists again in the new format.
+
+**Updating later (S3-3.0 and up):** download **`esphole_app_0x10000.bin`**, then **Dashboard > Settings > Firmware update > Install**. The board checks the file, installs it and restarts in about 30 seconds. A wrong file is refused and nothing changes.
+
+---
+
+## The real thing: zero soldering, just the ESP32
+
+![EspHOLE running on a real ESP32-S3 board, with its live dashboard](docs/real_build.jpg)
+
+*A real EspHOLE at work. On the right: the ESP32-S3 board hanging from its single USB-C cable, with the green status light on. No soldering, no wires, no extra parts. On the screen: the live dashboard, 5 minutes after start, with **255,181 ad and tracker domains** loaded and **28% of all lookups already blocked** (firmware S3-2.2).*
+
 ### How it is connected
 
 ![EspHOLE S3 schematic](docs/EspHOLE_S3_schematic.png)
@@ -62,7 +98,6 @@ The biggest update so far: faster, safer and harder to get around. Every functio
 
 ## Contents
 
-- [What's new in S3-3.0](#whats-new-in-s3-30)
 1. [How it works](#1-how-it-works)
 2. [What you need](#2-what-you-need)
 3. [Check your board](#3-check-your-board)
@@ -77,7 +112,6 @@ The biggest update so far: faster, safer and harder to get around. Every functio
 12. [Changing settings later](#12-changing-settings-later)
 13. [Troubleshooting](#13-troubleshooting)
 14. [Capacity, limits and security](#14-capacity-limits-and-security)
-15. [How this release was tested](#15-how-this-release-was-tested)
 
 ---
 
@@ -181,8 +215,6 @@ What these lines mean:
 | `firmware/dashboard/dashboard.html` | The dashboard page (source) | Any editor, then `tools/embed_dashboard.py` | Only to change the dashboard |
 | `tools/gen_blocklist.py` | Builds a custom `blocklist.bin` on your PC | **Python 3** | Optional |
 | `tools/embed_dashboard.py` | Puts the dashboard into the firmware (`web_pages.h`) | Python 3 | After editing the dashboard |
-| `tests/` | Unit tests of the core logic, and a reference list builder | `make -C tests` (g++) | For developers |
-| `docs/AUDIT_S3-3.0.md` | Function-by-function audit of this release | Any viewer | Reference |
 | `docs/EspHOLE_S3_schematic.png` / `.svg` | Circuit schematic and connection diagram | Any image viewer / browser | Reference |
 
 ---
@@ -514,19 +546,7 @@ Your Wi-Fi, fixed IP, password, lists, device names and saved blocklist are kept
 
 After updating from S3-2.x, your old list keeps working. The board converts it to the new format about 2 minutes after start (it downloads the lists again).
 
-Changes in **S3-3.0** (full details in [docs/AUDIT_S3-3.0.md](docs/AUDIT_S3-3.0.md)):
-- **No more lost lookups:** DNS now runs in its own task with a 48-packet pool, separate from the dashboard. Up to 256 lookups can wait for Cloudflare at once (was 64), and the oldest is given up instead of dropping new ones.
-- **DNS cache:** repeated lookups are answered instantly from memory.
-- **No more wrong blocks:** new list format with 46-bit fingerprints. In a test of 2 million random names, the old format wrongly blocked 154, the new one 0.
-- **IPv6:** EspHOLE answers over IPv6 too, so the router can announce it.
-- **More lists:** StevenBlack and the HaGeZi DoH bypass list added (about 313,000 domains).
-- **Real schedule:** internet time, update at 4 AM every 7 days, catches up if missed. The dashboard shows when the list was updated and when the next update is.
-- **Privacy and security:** dashboard behind the login, CSRF protection on every button, answers only your home network, upstream answers must match the question that was asked.
-- **Your lists:** Allow / Block buttons, plus "always allow / always block" lists, without reflashing.
-- **Device names** from your router, or your own names.
-- **Firmware update over Wi-Fi** from the dashboard.
-- **Smaller fixes:** correct Wi-Fi signal (no more "2 dBm"), clear list status instead of "idle", 24-hour chart kept across restarts, safe uploads (checked before anything is replaced).
-- **Code:** split into modules, core logic unit-tested on a PC, `gen_blocklist.py` defaults to the same lists as the board.
+Changes in **S3-3.0**: see [What's new in S3-3.0](#whats-new-in-s3-30) at the top of this page.
 
 Changes in **S3-2.2**: new dashboard with charts and KPIs, "blocked since install", fixed list area, safety check for much smaller lists.
 
@@ -592,19 +612,6 @@ Security notes:
 - Answers from Cloudflare / Quad9 are accepted only from the server that was asked, with a random 16-bit ID, from a random local port, and only if they answer the exact question that was asked.
 - The board downloads public blocklists over HTTPS **without checking the certificate**. Nothing private is sent, and a fake list could at worst block or unblock domains (the safety check catches lists that shrink a lot).
 - DNS blocking doesn't remove ads served from the same domain as the content (for example, YouTube video ads).
-
----
-
-## 15. How this release was tested
-
-Firmware **S3-3.0**:
-- Compiled with **Arduino-ESP32 4.0.0** for *ESP32S3 Dev Module* (8 MB flash, QSPI PSRAM, *8M with spiffs*), with **zero warnings** at `-Wall`. The `.bin` files come from that build.
-- The core logic (`core.cpp`: hashing, list format, builder, parser, DNS packets, cache, network checks) has **77 unit-test checks** in `tests/`, run on a PC with AddressSanitizer and UndefinedBehaviorSanitizer, plus 300,000 random-packet fuzz rounds.
-- On the five real default lists, the builder stores **all 313,097 unique domains** and finds every one of them again. In 2 million random lookups: **0 false blocks** with the new format, **154** with the old one.
-- `tools/gen_blocklist.py` and the board's builder produce **byte-for-byte identical** files from the same lists (same SHA-256).
-- The dashboard was checked in desktop and phone layouts with sample data, with no JavaScript errors.
-- A function-by-function audit is in [docs/AUDIT_S3-3.0.md](docs/AUDIT_S3-3.0.md).
-- Not tested on a real board yet at the time of release: the Wi-Fi / network parts can only be proven on hardware. Please report problems with the serial log (115200 baud).
 
 ---
 
