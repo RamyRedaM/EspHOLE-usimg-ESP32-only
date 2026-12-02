@@ -16,6 +16,44 @@ EspHOLE is a small DNS server. Every phone, PC and TV in your home asks it for t
 
 ---
 
+## What's new in S3-3.0
+
+The biggest update so far: faster, safer and harder to get around. Every function was reviewed, see the [full audit](docs/AUDIT_S3-3.0.md).
+
+| New feature | What it means for you |
+|---|---|
+| **DNS in its own task** | Lookups never wait for the dashboard. No more "Dropped" packets or 2-second answers when the board is busy. |
+| **DNS cache** | Repeated lookups are answered instantly from memory (often 40 to 50% of all traffic). New card: *Answered instantly*. |
+| **Zero wrong blocks** | New list format with 46-bit fingerprints: 0 wrong blocks in 2 million test lookups (the old format had 154). |
+| **More lists, fewer bypasses** | StevenBlack and the HaGeZi DoH list added (3,600 encrypted-DNS servers that apps use to sneak past). About 313,000 domains. |
+| **IPv6** | EspHOLE answers over IPv6 too, so devices can't leak around it. |
+| **Real 4 AM schedule** | Internet time: the list updates every 7 days at 4 AM your time, even after restarts. The dashboard shows the last and next update. |
+| **One-tap Allow / Block** | Buttons in the log and top lists, plus your own *Always allow* / *Always block* lists. No reflash. |
+| **Device names** | Names come from your router automatically. Tap one to rename it. |
+| **Firmware update over Wi-Fi** | Install new versions from the dashboard. No USB cable needed. |
+| **Private and secure** | Login for every page, protection against malicious websites pressing buttons for you, answers only your home network. |
+| **Small fixes** | Correct Wi-Fi signal, clear list status, 24-hour chart kept across restarts. |
+
+**Live KPIs and the 24-hour chart.** Eight cards, including the new *Answered instantly* (cache) and *Blocked since install*:
+
+![KPI cards and queries chart](docs/screens/kpi_chart.png)
+
+**Query log with one-tap Allow / Block, and the System panel** (IPv6 addresses, cache hit rate, upstream health, busy drops, internet clock):
+
+![Query log, controls and system panel](docs/screens/log_system.png)
+
+**Your own lists and firmware update over Wi-Fi:**
+
+![Your lists, settings and firmware update](docs/screens/lists_settings.png)
+
+**On a phone** the cards stack into two columns, and the log colours each domain by result (red = blocked, teal = cached):
+
+<img src="docs/screens/phone.png" alt="EspHOLE dashboard on a phone" width="600">
+
+*Screenshots of the S3-3.0 dashboard with sample data.*
+
+---
+
 ### How it is connected
 
 ![EspHOLE S3 schematic](docs/EspHOLE_S3_schematic.png)
@@ -24,6 +62,7 @@ EspHOLE is a small DNS server. Every phone, PC and TV in your home asks it for t
 
 ## Contents
 
+- [What's new in S3-3.0](#whats-new-in-s3-30)
 1. [How it works](#1-how-it-works)
 2. [What you need](#2-what-you-need)
 3. [Check your board](#3-check-your-board)
@@ -383,7 +422,7 @@ If the LED never lights at all, some boards need the tiny **"RGB"** solder pad b
 
 ![EspHOLE dashboard](docs/dashboard_preview.png)
 
-*Preview with sample data. It works on phones too: the cards stack into two columns.*
+*The full S3-3.0 dashboard (sample data). On phones the cards stack into two columns: see [What's new in S3-3.0](#whats-new-in-s3-30).*
 
 The dashboard asks for the login (user `admin`). That keeps your family's browsing history private from guests on your Wi-Fi.
 
